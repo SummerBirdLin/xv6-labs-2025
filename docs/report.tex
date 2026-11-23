@@ -1,0 +1,432 @@
+\documentclass[12pt,a4paper]{ctexart}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!70!black},
+  commentstyle=\color{green!45!black},
+  stringstyle=\color{red!60!black},
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  frame=single,
+  breaklines=true,
+  showstringspaces=false,
+  tabsize=2,
+  columns=fullflexible,
+}
+
+\title{xv6 Lab 5：Copy-on-Write Fork 实验报告}
+\author{}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\section{实验任务}
+
+在 xv6 内核中实现写时复制（Copy-on-Write，COW）的 \texttt{fork()}。传统的
+\texttt{fork()} 会立刻为子进程复制父进程的全部用户内存，当父进程占用内存较大时
+既慢又浪费——尤其在 \texttt{fork()} 之后紧跟 \texttt{exec()} 的常见场景下，被复制
+的内存往往根本不会被使用。COW 将物理页的分配与复制推迟到某一方真正写入时，
+从而显著降低 \texttt{fork()} 的开销。
+
+本实验的验收标准为：修改后的内核能够完整通过 \texttt{cowtest} 与
+\texttt{usertests -q} 两个测试程序。
+
+\section{实现思路}
+
+\subsection{总体设计}
+
+COW 的核心在于利用虚拟内存提供的一层间接：内核可以通过修改 PTE 中的权限位来
+拦截进程的内存访问。整体流程如下：
+
+\begin{enumerate}
+  \item \textbf{fork 阶段}：\texttt{uvmcopy()} 不再为子进程分配新页，而是让父子
+        双方的用户 PTE 指向同一物理页，同时清除双方 PTE 的 \texttt{PTE\_W} 位并
+        打上 COW 标记，并将该物理页的引用计数加一。
+  \item \textbf{写入触发缺页}：任一方首次写入该页时，由于页不可写，CPU 触发
+        store page fault（\texttt{scause = 15}），进入内核的 \texttt{usertrap()}，
+        转由 \texttt{vmfault()} 处理。
+  \item \textbf{内核处理}：为触发缺页的进程分配一个新物理页，把旧页内容复制过去，
+        将 PTE 改指向新页并恢复 \texttt{PTE\_W}、清除 COW 标记，同时对旧页的引用
+        计数减一。
+  \item \textbf{返回用户态}：重新执行引发缺页的写指令，此时该页已是本进程私有的
+        可写副本。
+\end{enumerate}
+
+\subsection{COW 页的标记方式}
+
+RISC-V Sv39 的 PTE 中，最低 10 位为标志位，其中第 8、9 位是 RSW（reserved for
+software）位，硬件不使用，天然适合记录软件自定义的语义。本实验使用第 8 位作为
+COW 标记：
+
+\begin{lstlisting}[language=C]
+// kernel/riscv.h
+#define PTE_V (1L << 0) // valid
+#define PTE_R (1L << 1)
+#define PTE_W (1L << 2)
+#define PTE_X (1L << 3)
+#define PTE_U (1L << 4) // user can access
+#define PTE_COW (1L << 8)
+\end{lstlisting}
+
+之所以必须用独立的标志位而不是“引用计数大于 1 就当作 COW”，是因为 exec 加载的
+代码段本身就是只读的（仅有 \texttt{PTE\_R|PTE\_X|PTE\_U}，无 \texttt{PTE\_W}），
+fork 之后它的引用计数同样大于 1。若仅凭引用计数判断，进程写代码段时会被错误地
+当作 COW 允许写入；而实验要求写这种天生只读的页必须杀死进程。因此“该页曾经可写”
+这一信息必须保存在 PTE 中。
+
+此外，\texttt{PTE\_FLAGS(pte)} 的掩码为 \texttt{0x3FF}，恰好覆盖了 bit 0--9
+（含 RSW 位），因此 fork 时用 \texttt{flags = PTE\_FLAGS(*pte)} 取的标志会自动
+带上 COW 标记。
+
+\subsection{页错误处理流程}
+
+RISC-V 在缺页时通过 \texttt{scause} 区分原因，通过 \texttt{stval} 给出出错地址：
+\texttt{13} 为读缺页（load page fault），\texttt{15} 为写缺页（store page fault）。
+本实验所属的 xv6 分支已实现惰性分配（lazy allocation），\texttt{usertrap()} 中
+已挂好如下分发路径：
+
+\begin{lstlisting}[language=C]
+// kernel/trap.c
+} else if((r_scause() == 15 || r_scause() == 13) &&
+          vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
+  // page fault on lazily-allocated page
+}
+\end{lstlisting}
+
+其中 \texttt{read} 参数为 1 表示读缺页、0 表示写缺页。若 \texttt{vmfault()}
+返回 0，\texttt{usertrap()} 会走到 \texttt{setkilled(p)} 杀死进程——这正是
+“写只读页被杀”以及“COW 复制时内存不足被杀”所需的现成机制。
+
+\subsection{引用计数的设计与维护}
+
+一个物理页可能被多个进程的页表同时引用，只有最后一个引用消失时才能释放。
+本实验为每个物理页维护一个引用计数：
+
+\begin{itemize}
+  \item \textbf{数据结构}：一个静态数组，以下标为物理页号（\texttt{pa / PGSIZE}）
+        索引。数组长度取 \texttt{PHYSTOP / PGSIZE}，覆盖整个可用物理内存。
+        \texttt{PHYSTOP} 为 128\,MB，因此数组约 32768 个 \texttt{int}，约 128\,KB。
+  \item \textbf{置 1}：\texttt{kalloc()} 分配成功时，计数置为 1。
+  \item \textbf{加一}：\texttt{uvmcopy()} 使子进程共享父进程的某页时，
+        调用 \texttt{krefinc()} 加一。
+  \item \textbf{减一}：任何进程从页表中丢弃该页时（最终都经由 \texttt{kfree()}）减一；
+        仅当计数归零时才真正把页放回空闲链表，否则直接返回、不动该页。
+  \item \textbf{并发保护}：所有计数的增减都在 \texttt{kmem.lock} 下完成，避免并发
+        \texttt{fork}/\texttt{exit} 造成计数丢失。
+  \item \textbf{初始化}：\texttt{kinit()} 先把整个数组置 1，再调用 \texttt{freerange()}。
+        \texttt{freerange()} 会对每一页调用 \texttt{kfree()}，把计数从 1 减到 0，
+        从而正确地加入空闲链表。
+\end{itemize}
+
+需要特别注意的是，\texttt{uvmunmap()} 释放 PTE 时已经调用 \texttt{kfree()}，
+因此 \texttt{uvmfree()}、\texttt{uvmdealloc()}、exec 释放旧页表等路径都会自然地
+递减引用计数，无需额外修改——这正是该设计的简洁之处。
+
+\section{核心代码实现}
+
+\subsection{物理页分配器（kernel/kalloc.c）}
+
+在 \texttt{kalloc.c} 中新增引用计数数组与 \texttt{krefinc()}：
+
+\begin{lstlisting}[language=C]
+// reference count of each physical page, indexed by pa/PGSIZE.
+// a page is returned to the freelist only when its count drops to 0.
+static int ref[PHYSTOP/PGSIZE];
+
+// increment the reference count of the page containing pa.
+// used by uvmcopy() when a child shares a parent's page.
+void
+krefinc(void* pa){
+  acquire(&kmem.lock);
+  ref[(uint64)pa/PGSIZE]++;
+  release(&kmem.lock);
+}
+\end{lstlisting}
+
+\texttt{kinit()} 中初始化计数，\texttt{kalloc()} 成功时置 1：
+
+\begin{lstlisting}[language=C]
+void
+kinit()
+{
+  initlock(&kmem.lock, "kmem");
+  for(int i = 0; i < PHYSTOP/PGSIZE; i++)
+    ref[i] = 1;
+  freerange(end, (void*)PHYSTOP);
+}
+
+void *
+kalloc(void)
+{
+  struct run *r;
+
+  acquire(&kmem.lock);
+  r = kmem.freelist;
+  if(r){
+    kmem.freelist = r->next;
+    ref[(uint64)r/PGSIZE] = 1;
+  }
+  release(&kmem.lock);
+
+  if(r)
+    memset((char*)r, 5, PGSIZE); // fill with junk
+  return (void*)r;
+}
+\end{lstlisting}
+
+\texttt{kfree()} 改为“计数归零才真正释放”：
+
+\begin{lstlisting}[language=C]
+void
+kfree(void *pa)
+{
+  struct run *r;
+
+  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+    panic("kfree");
+
+  r = (struct run*)pa;
+
+  acquire(&kmem.lock);
+  int *rf = &ref[(uint64)pa / PGSIZE];
+  if(--(*rf) > 0){
+    // another page table still refers to this page; leave it alone.
+    release(&kmem.lock);
+    return;
+  }
+  if(*rf < 0)
+    panic("kfree: freeing a page with refcount 0");
+  // last reference: fill with junk to catch dangling refs, and free.
+  memset(pa, 1, PGSIZE);
+  r->next = kmem.freelist;
+  kmem.freelist = r;
+  release(&kmem.lock);
+}
+\end{lstlisting}
+
+\subsection{fork：共享映射（kernel/vm.c 的 uvmcopy）}
+
+与原始版本“为每页 \texttt{kalloc} 并 \texttt{memmove}”不同，现在子进程直接映射
+父进程的物理页，仅修改 PTE 权限：
+
+\begin{lstlisting}[language=C]
+int
+uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
+{
+  pte_t *pte;
+  uint64 pa, i;
+  uint flags;
+
+  for(i = 0; i < sz; i += PGSIZE){
+    if((pte = walk(old, i, 0)) == 0)
+      continue;
+    if((*pte & PTE_V) == 0)
+      continue;
+    pa = PTE2PA(*pte);
+    flags = PTE_FLAGS(*pte);
+    // only user-writable pages become COW.  read-only text pages stay
+    // read-only, and the stack guard page (PTE_W but no PTE_U) must not
+    // be made COW either, or a write to it would never kill the process.
+    if((flags & PTE_W) && (flags & PTE_U)){
+      flags = (flags & ~PTE_W) | PTE_COW;   // child: read-only + COW
+      *pte = (*pte & ~PTE_W) | PTE_COW;     // parent: keep PA/A/D, drop W, set COW
+    }
+    if(mappages(new, i, PGSIZE, pa, flags) != 0)
+      goto err;
+    krefinc((void*)pa);
+  }
+  return 0;
+
+ err:
+  uvmunmap(new, 0, i / PGSIZE, 1);
+  return -1;
+}
+\end{lstlisting}
+
+这里有三个关键点：
+
+\begin{enumerate}
+  \item \textbf{只对可写的用户页打 COW 标记}。条件包含 \texttt{PTE\_U}，是因为
+        用户栈下方的保护页（guard page）具有 \texttt{PTE\_W} 但没有 \texttt{PTE\_U}
+        （由 exec 中的 \texttt{uvmclear()} 清除）。若只看 \texttt{PTE\_W}，保护页也会
+        被当作 COW 页；日后子进程越界写栈时，缺页处理会“合法地”为它分配一页新内存，
+        进程不会被杀死，导致 \texttt{usertests} 的 \texttt{stacktest} 失败。
+  \item 修改 PTE 时保留原有物理地址与 A/D 位，只清除 \texttt{PTE\_W}、置上
+        \texttt{PTE\_COW}。
+  \item 子进程映射成功后立即 \texttt{krefinc()}；若映射失败，\texttt{uvmunmap()}
+        会把此前已经 \texttt{krefinc} 的页逐一递减，计数不会泄漏。
+\end{enumerate}
+
+\subsection{COW 复制（kernel/vm.c 的 cowcopy）}
+
+将“分配新页、复制内容、改写 PTE、释放旧引用”这一组操作抽取为独立函数，
+供缺页处理与 \texttt{copyout()} 共用：
+
+\begin{lstlisting}[language=C]
+int
+cowcopy(pagetable_t pagetable, uint64 va)
+{
+  pte_t *pte;
+  uint64 pa, flags;
+  char *mem;
+
+  va = PGROUNDDOWN(va);
+  pte = walk(pagetable, va, 0);
+  if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_COW) == 0)
+    return -1;
+  if((mem = kalloc()) == 0)
+    return -1;                       // PTE left untouched, so failure is safe
+  pa = PTE2PA(*pte);
+  flags = PTE_FLAGS(*pte);
+  memmove(mem, (char*)pa, PGSIZE);
+  *pte = PA2PTE((uint64)mem) | (flags & ~PTE_COW) | PTE_W;
+  kfree((void*)pa);                  // drop this process's reference to the old page
+  return 0;
+}
+\end{lstlisting}
+
+严格遵循的顺序是“分配 → 复制 → 改 PTE → 释放旧页”。特别地，\texttt{kalloc()}
+失败时立即返回且 PTE 完全未被改动，因此失败是安全的；若先置 \texttt{PTE\_W}
+再分配，则分配失败时该页仍是共享的却已可写，父子双方会立刻互相覆盖。
+
+\subsection{缺页处理（kernel/vm.c 的 vmfault）}
+
+在原有惰性分配的基础上增加 COW 分支，未映射的情形仍走原来的分配路径：
+
+\begin{lstlisting}[language=C]
+uint64
+vmfault(pagetable_t pagetable, uint64 va, int read)
+{
+  uint64 mem;
+  pte_t *pte;
+  struct proc *p = myproc();
+
+  if(va >= p->sz)
+    return 0;
+  va = PGROUNDDOWN(va);
+  pte = walk(pagetable, va, 0);
+
+  if(pte && (*pte & PTE_V)){
+    if((*pte & PTE_W) == 0 && (*pte & PTE_COW) && read == 0){
+      if(cowcopy(pagetable, va) < 0)
+        return 0;                  // out of memory: usertrap will kill us
+      return PTE2PA(*pte);         // the freshly copied page
+    }
+    return 0;                      // read fault, or a genuinely read-only page
+  }
+
+  // not mapped: fall through to the lazy-allocation path
+  mem = (uint64)kalloc();
+  if(mem == 0)
+    return 0;
+  memset((void*)mem, 0, PGSIZE);
+  if(mappages(pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0){
+    kfree((void*)mem);
+    return 0;
+  }
+  return mem;
+}
+\end{lstlisting}
+
+判断条件必须同时要求“不可写”“带 COW 标记”且“是写缺页”，三者缺一不可：
+对只读缺页（\texttt{read == 1}）或天生只读的页返回 0，由 \texttt{usertrap()}
+杀死进程；COW 复制因内存不足失败时同样返回 0，符合“无内存则杀死进程”的要求。
+
+\subsection{copyout 的适配（kernel/vm.c 的 copyout）}
+
+\texttt{copyout()} 由内核直接把字节写入用户页的物理地址，绕过了 MMU，
+不会触发缺页，因此必须显式处理 COW 页：
+
+\begin{lstlisting}[language=C]
+    pte = walk(pagetable, va0, 0);
+    // a mapped-but-not-writable page is either genuinely read-only
+    // (text, stack guard) or a COW page.  only the latter may be
+    // written, and only after taking a private copy.
+    if(pte == 0 || (*pte & PTE_V) == 0)
+      return -1;
+    if((*pte & PTE_W) == 0){
+      if((*pte & PTE_COW) == 0 || cowcopy(pagetable, va0) < 0)
+        return -1;
+      pa0 = PTE2PA(*pte);        // cowcopy replaced the PTE; re-read the address
+    }
+\end{lstlisting}
+
+这里有两个易错点：其一，\texttt{cowcopy()} 会把 PTE 改指向新页，因此之前由
+\texttt{walkaddr()} 取出的 \texttt{pa0} 已经失效，必须重新读取，否则仍会写进
+父进程共享的旧页（\texttt{cowtest} 的 \texttt{file} 测试正是用来捕捉此问题）；
+其二，\texttt{cowcopy()} 失败时必须返回 $-1$，不能继续写。
+
+\section{关键设计与易错点小结}
+
+\begin{itemize}
+  \item \textbf{COW 标记必须独立于引用计数}，否则无法区分“曾经可写”与“天生只读”。
+  \item \textbf{栈保护页必须排除}：\texttt{uvmcopy()} 中的 \texttt{PTE\_U} 检查保证
+        保护页不会被标成 COW，从而越界访问仍能杀死进程。
+  \item \textbf{copyout 必须重取物理地址}，并在复制失败时返回错误。
+  \item \textbf{kalloc 失败时不得改动 PTE}，保证失败可安全回滚。
+  \item \textbf{引用计数的增减必须加锁}，否则并发 fork/exit 将导致计数错误，
+        进而提前释放或永不释放物理页。
+  \item \textbf{初始化顺序}：先给计数数组置 1，再 \texttt{freerange()}，
+        否则 \texttt{freerange()} 的第一次 \texttt{kfree()} 就会把计数减成负数。
+\end{itemize}
+
+\section{测试结果}
+
+\subsection{cowtest}
+
+\texttt{cowtest} 全部通过，其中 \texttt{simple} 连续通过两次（证明第一次
+\texttt{fork} 占用的物理页已被正确回收），\texttt{file} 通过（证明
+\texttt{copyout} 的 COW 处理正确，未污染父进程），\texttt{forkfork} 通过
+（证明引用计数在并发下无竞态）：
+
+\begin{center}
+  \includegraphics[width=0.75\textwidth]{cowtest.png}
+\end{center}
+
+\subsection{usertests -q}
+
+\texttt{usertests -q} 输出 \texttt{ALL TESTS PASSED}：
+
+\begin{center}
+  \includegraphics[width=0.75\textwidth]{usertest1.png}
+\end{center}
+
+\begin{center}
+  \includegraphics[width=0.75\textwidth]{usertest2.png}
+\end{center}
+
+输出中出现的若干 \texttt{usertrap(): unexpected scause \ldots} 属于正常现象：
+\texttt{kernmem}、\texttt{MAXVAplus}、\texttt{stacktest}、\texttt{nowrite}、
+\texttt{sbrkbugs}、\texttt{lazy\_unmap} 等测试会故意访问非法地址，期望内核
+杀死子进程，内核打印该提示后调用 \texttt{setkilled()} 正是预期行为。
+
+\subsection{make grade}
+
+\texttt{make grade} 得分为 130/130：
+
+\begin{center}
+  \includegraphics[width=0.85\textwidth]{makegrade.png}
+\end{center}
+
+\section{总结}
+
+本实验通过在 PTE 中引入软件定义的 COW 标志位，将 \texttt{fork()} 的物理页复制
+推迟到真正写入时，并用每物理页的引用计数解决了共享页的释放时机问题。实现中
+最需要小心的是三类边界：只读页与栈保护页不能被错误地当作 COW 页；
+\texttt{copyout()} 绕过 MMU 必须自行模拟 COW；以及引用计数在并发场景下的
+原子性与初始化顺序。最终 \texttt{cowtest} 与 \texttt{usertests -q} 均全部通过。
+
+\section*{附：耗时}
+
+约 5 小时。
+
+\end{document}
