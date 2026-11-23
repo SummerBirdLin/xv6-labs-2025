@@ -1,0 +1,24 @@
+1. Which registers contain arguments to functions? For example, which register holds 13 in main's call to printf?
+Registers a0 through a7 hold arguments to functions. In main's call to printf, register a2 holds 13 (a0 holds the format string address, and a1 holds 12).
+
+2. Where is the call to function f in the assembly code for main? Where is the call to g? (Hint: the compiler may inline functions.)
+Neither call appears in main's assembly code. The compiler optimized and inlined g(x) into f(x) and f(8) into main, evaluating f(8)+1 = 12 at compile time (resulting in `li a1, 12`).
+
+3. At what address is the function printf located?
+0x6f6 (or 0x00000000000006f6).
+
+4. What value is in the register ra just after the jalr to printf in main?
+0x34 (the address of the instruction immediately following the jal/jalr instruction at 0x30).
+
+5. Run the following code.
+unsigned int i = 0x00646c72;
+printf("H%x Wo%s", 57616, (char *) &i);
+What is the output?
+The output is "He110 World". (57616 in hex is e110; in little-endian, 0x00646c72 stores bytes 0x72 ('r'), 0x6c ('l'), 0x64 ('d'), 0x00 ('\0') in ascending memory addresses).
+
+If the RISC-V were instead big-endian what would you set i to in order to yield the same output? Would you need to change 57616 to a different value?
+For big-endian, i should be set to 0x726c6400 so that the bytes in memory remain 'r', 'l', 'd', '\0'. 57616 does not need to be changed because %x formats the integer value itself regardless of endianness.
+
+6. In the following code, what is going to be printed after 'y='? (note: the answer is not a specific value.) Why does this happen?
+printf("x=%d y=%d", 3);
+It will print whatever value happens to be in register a2 before the call to printf. This happens because printf expects the second integer argument (for the second %d) in register a2, but the caller only provided one integer argument (3 in a1).

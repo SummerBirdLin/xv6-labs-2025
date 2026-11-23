@@ -1,0 +1,337 @@
+\documentclass[12pt, a4paper]{ctexart}
+
+% 常用宏包
+\usepackage{geometry}
+\geometry{left=2.5cm, right=2.5cm, top=2.5cm, bottom=2.5cm}
+\usepackage{graphicx}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{hyperref}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{amsmath}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    urlcolor=blue,
+    citecolor=blue
+}
+
+% C 语言代码高亮样式配置
+\definecolor{codegreen}{rgb}{0,0.6,0}
+\definecolor{codegray}{rgb}{0.5,0.5,0.5}
+\definecolor{codepurple}{rgb}{0.58,0,0.82}
+\definecolor{backcolour}{rgb}{0.97,0.97,0.97}
+
+\lstset{
+    language=C,
+    backgroundcolor=\color{backcolour},
+    commentstyle=\color{codegreen},
+    keywordstyle=\color{blue}\bfseries,
+    numberstyle=\tiny\color{codegray},
+    stringstyle=\color{codepurple},
+    basicstyle=\ttfamily\small,
+    breakatwhitespace=false,
+    breaklines=true,
+    captionpos=b,
+    keepspaces=true,
+    numbers=left,
+    numbersep=5pt,
+    showspaces=false,
+    showstringspaces=false,
+    showtabs=false,
+    tabsize=2,
+    frame=single,
+    rulecolor=\color{gray!40}
+}
+
+\title{\textbf{MIT 6.1810: Operating System Engineering \\ Lab: Traps 实验报告}}
+\author{姓名：XXX \quad 学号：XXXXXXXX}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\tableofcontents
+\newpage
+
+% ============================================================
+\section{实验概述}
+本实验围绕 RISC-V 架构下的陷入（Trap）机制、函数调用栈帧结构以及用户态中断/异常处理展开。实验共包含以下三个任务：
+\begin{enumerate}
+    \item \textbf{RISC-V assembly (easy)}：阅读 \texttt{user/call.c} 及其反汇编文件 \texttt{user/call.asm}，分析 RISC-V 函数调用规约、编译器内联优化、跳转指令返回地址以及字节序（Endianness）等底层机制，并完成 \texttt{answers-traps.txt} 中的问题。
+    \item \textbf{Backtrace (moderate)}：利用编译器维护的栈帧指针（Frame Pointer，保存在寄存器 \texttt{s0} 中），在 \texttt{kernel/printf.c} 中实现栈回溯函数 \texttt{backtrace()}，打印当前内核调用链上每一层栈帧保存的返回地址，并在 \texttt{sys\_pause()} 和 \texttt{panic()} 中调用。
+    \item \textbf{Alarm (hard)}：为 xv6 添加 \texttt{sigalarm(interval, handler)} 和 \texttt{sigreturn()} 系统调用，实现用户级周期性定时器回调机制。当进程在用户态消耗指定数量的 CPU 时钟周期（ticks）后，内核主动使进程跳转至用户态 \texttt{handler} 执行，并在 \texttt{sigreturn} 时恢复被打断的用户寄存器现场以无缝继续原程序执行。
+\end{enumerate}
+
+% ============================================================
+\section{任务一：RISC-V assembly 问题解答}
+
+通过编译生成的 \texttt{user/call.asm}，其中的 \texttt{g}、\texttt{f} 与 \texttt{main} 反汇编代码如下：
+\begin{lstlisting}[language={}, caption={\texttt{user/call.asm} 中 \texttt{g}、\texttt{f} 与 \texttt{main} 的反汇编代码}]
+0000000000000000 <g>:
+   0:	1141                	addi	sp,sp,-16
+   2:	e422                	sd	s0,8(sp)
+   4:	0800                	addi	s0,sp,16
+   6:	250d                	addiw	a0,a0,3
+   8:	6422                	ld	s0,8(sp)
+   a:	0141                	addi	sp,sp,16
+   c:	8082                	ret
+
+000000000000000e <f>:
+   e:	1141                	addi	sp,sp,-16
+  10:	e422                	sd	s0,8(sp)
+  12:	0800                	addi	s0,sp,16
+  14:	250d                	addiw	a0,a0,3
+  16:	6422                	ld	s0,8(sp)
+  18:	0141                	addi	sp,sp,16
+  1a:	8082                	ret
+
+000000000000001c <main>:
+  1c:	1141                	addi	sp,sp,-16
+  1e:	e406                	sd	ra,8(sp)
+  20:	e022                	sd	s0,0(sp)
+  22:	0800                	addi	s0,sp,16
+  printf("%d %d\n", f(8)+1, 13);
+  24:	4635                	li	a2,13
+  26:	45b1                	li	a1,12
+  28:	00001517          	auipc	a0,0x1
+  2c:	88850513          	addi	a0,a0,-1912 # 8b0 <malloc+0x106>
+  30:	6c6000ef          	jal	6f6 <printf>
+  exit(0);
+  34:	4501                	li	a0,0
+  36:	298000ef          	jal	2ce <exit>
+\end{lstlisting}
+
+针对实验文档中的 6 个问题（对应 \texttt{answers-traps.txt}），解答如下：
+
+\begin{enumerate}
+    \item \textbf{Which registers contain arguments to functions? For example, which register holds 13 in main's call to printf?}
+    
+    \textbf{答}：在 RISC-V 调用规约中，寄存器 \texttt{a0} 至 \texttt{a7} 用于传递函数的前 8 个参数。在 \texttt{main} 调用 \texttt{printf("\%d \%d\textbackslash n", f(8)+1, 13)} 时，第 3 个参数 \texttt{13} 存放在寄存器 \textbf{\texttt{a2}} 中（对应指令 \texttt{li a2, 13}；此外 \texttt{a0} 存放格式字符串地址，\texttt{a1} 存放计算结果 \texttt{12}）。
+
+    \item \textbf{Where is the call to function f in the assembly code for main? Where is the call to g? (Hint: the compiler may inline functions.)}
+    
+    \textbf{答}：\texttt{main} 的汇编代码中既没有对 \texttt{f} 的调用，也没有对 \texttt{g} 的调用。原因是 GCC 编译器开启了优化（\texttt{-O}），将 \texttt{g(x)} 内联（inline）到了 \texttt{f(x)} 中，又将 \texttt{f(8)} 内联到了 \texttt{main} 中，并在编译期通过常量折叠直接算出了 \texttt{f(8) + 1 = 12}，最终生成了一条立即数加载指令 \texttt{li a1, 12}。
+
+    \item \textbf{At what address is the function printf located?}
+    
+    \textbf{答}：由 \texttt{0x30} 处的跳转指令 \texttt{jal 6f6 <printf>} 可知，\texttt{printf} 函数位于地址 \textbf{\texttt{0x6f6}}（即 \texttt{0x00000000000006f6}）。
+
+    \item \textbf{What value is in the register ra just after the jalr to printf in main?}
+    
+    \textbf{答}：\texttt{jal}/\texttt{jalr} 指令会将跳转指令的下一条指令地址（$\text{PC} + 4$）保存到 \texttt{ra} 寄存器中。在 \texttt{main} 中，跳转到 \texttt{printf} 的指令位于 \texttt{0x30}，因此执行后 \texttt{ra} 中的值为下一条指令（\texttt{li a0, 0}）的地址 \textbf{\texttt{0x34}}。
+
+    \item \textbf{Run the following code:}
+\begin{lstlisting}[language=C]
+unsigned int i = 0x00646c72;
+printf("H%x Wo%s", 57616, (char *) &i);
+\end{lstlisting}
+    \textbf{What is the output? If the RISC-V were instead big-endian what would you set \texttt{i} to in order to yield the same output? Would you need to change \texttt{57616} to a different value?}
+    
+    \textbf{答}：
+    \begin{itemize}
+        \item \textbf{输出结果}：\texttt{He110 World}。因为十进制 \texttt{57616} 转为十六进制是 \texttt{0xe110}，所以 \texttt{"H\%x"} 输出 \texttt{He110}；同时 RISC-V 为小端序（Little-endian），低位字节存放在低内存地址，因此 \texttt{0x00646c72} 在内存中从低地址到高地址依次存放字节 \texttt{0x72} (\texttt{'r'})、\texttt{0x6c} (\texttt{'l'})、\texttt{0x64} (\texttt{'d'})、\texttt{0x00} (\texttt{'\textbackslash 0'})，\texttt{\%s} 按字节读取得到 \texttt{rld}，合起来即 \texttt{World}。
+        \item \textbf{若为大端序（Big-endian）}：需要将 \texttt{i} 设置为 \textbf{\texttt{0x726c6400}}，才能保证内存中从低地址到高地址依然是 \texttt{'r'}、\texttt{'l'}、\texttt{'d'}、\texttt{'\textbackslash 0'}。而 \textbf{\texttt{57616} 不需要修改}，因为 \texttt{\%x} 格式化的是整个整数的数值大小，与内存中的字节存储顺序无关。
+    \end{itemize}
+
+    \item \textbf{In the following code, what is going to be printed after \texttt{'y='}? (note: the answer is not a specific value.) Why does this happen?}
+\begin{lstlisting}[language=C]
+printf("x=%d y=%d", 3);
+\end{lstlisting}
+    \textbf{答}：\texttt{'y='} 后面会打印出调用 \texttt{printf} 前\textbf{寄存器 \texttt{a2} 中残留的任意值}。因为格式字符串中有两个 \texttt{\%d} 占位符，\texttt{printf} 会分别从 \texttt{a1} 和 \texttt{a2} 寄存器中读取第一个和第二个整型参数，但调用者只传入了一个参数（\texttt{3} 被放入 \texttt{a1}），未给 \texttt{a2} 赋值，故直接读取了 \texttt{a2} 原有的值。
+\end{enumerate}
+
+% ============================================================
+\section{任务二：Backtrace（内核栈回溯）}
+
+\subsection{设计原理与栈帧结构}
+在 xv6 中，GCC 编译选项包含 \texttt{-fno-omit-frame-pointer}，每个 C 函数在入口处都会建立栈帧，并将当前栈帧的顶部地址（Frame Pointer，帧指针）保存在寄存器 \texttt{s0} 中。每个栈帧距离帧指针 \texttt{fp} 的固定偏移处保存了两个关键信息：
+\begin{itemize}
+    \item \texttt{fp - 8}：保存当前函数的返回地址（Saved Return Address, \texttt{ra}）；
+    \item \texttt{fp - 16}：保存调用者（上一层函数）的栈帧指针（Saved Frame Pointer, \texttt{prev\_fp}）。
+\end{itemize}
+
+此外，xv6 为每个进程分配的内核栈（\texttt{p->kstack}）恰好是单独的一个页对齐的 4KB 页面（\texttt{PGSIZE}），且下方紧邻未映射的 Guard Page。当进程从用户态陷入内核进入 \texttt{usertrap()} 时，初始栈顶指针 \texttt{sp} 位于该页面的最高地址边界 \texttt{PGROUNDUP(fp)}。因此，只需从当前 \texttt{s0} 开始，沿着 \texttt{fp = *(uint64*)(fp - 16)} 不断向高地址回溯，直到 \texttt{fp} 到达页面上界 \texttt{PGROUNDUP(fp)} 时停止即可。
+
+\subsection{核心代码实现}
+
+\subsubsection{读取帧指针寄存器 \texttt{s0}（\texttt{kernel/riscv.h}）}
+在 \texttt{kernel/riscv.h} 中添加内联汇编函数 \texttt{r\_fp()}，用于读取当前的 \texttt{s0} 寄存器：
+\begin{lstlisting}[language=C, caption={\texttt{kernel/riscv.h} 中添加 \texttt{r\_fp()}}]
+static inline uint64 r_fp(){
+  uint64 x;
+  asm volatile("mv %0, s0" : "=r" (x));
+  return x;
+}
+\end{lstlisting}
+
+\subsubsection{实现 \texttt{backtrace()} 与 \texttt{panic()} 调用（\texttt{kernel/printf.c}）}
+在 \texttt{kernel/defs.h} 中声明 \texttt{void backtrace(void);}，并在 \texttt{kernel/printf.c} 中实现 \texttt{backtrace()}，同时在 \texttt{panic()} 和 \texttt{sys\_pause()} 中加入对 \texttt{backtrace()} 的调用：
+\begin{lstlisting}[language=C, caption={\texttt{kernel/printf.c} 中实现 \texttt{backtrace()}}]
+void
+panic(char *s)
+{
+  panicking = 1;
+  printf("panic: ");
+  printf("%s\n", s);
+  backtrace();
+  panicked = 1; // freeze uart output from other CPUs
+  for(;;)
+    ;
+}
+
+void backtrace (void){
+  printf("backtrace:\n");
+  uint64 fp = r_fp();
+  while(fp < PGROUNDUP(fp)){
+    printf("%p\n", *(void**)(fp-8));
+    fp = *(uint64*)(fp-16);
+  }
+}
+\end{lstlisting}
+
+\subsection{测试结果}
+在 xv6 中运行 \texttt{bttest}，输出三层调用栈的返回地址，并在宿主机终端使用 \texttt{addr2line -e kernel/kernel} 解析出对应的源码文件名与行号（依次对应 \texttt{sys\_pause} $\leftarrow$ \texttt{syscall} $\leftarrow$ \texttt{usertrap}），结果如图 \ref{fig:bttest} 所示：
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{bttest.png}
+    \caption{\texttt{bttest} 栈回溯输出与 \texttt{addr2line} 解析结果}
+    \label{fig:bttest}
+\end{figure}
+
+% ============================================================
+\section{任务三：Alarm（用户态周期性定时器回调）}
+
+\subsection{设计原理}
+为了实现用户级周期性中断处理（\texttt{sigalarm} 与 \texttt{sigreturn}），需要解决以下三个核心问题：
+\begin{enumerate}
+    \item \textbf{周期性计数与跳转（\texttt{test0}）}：在进程控制块 \texttt{struct proc} 中记录报警周期 \texttt{alarm\_interval}、处理函数地址 \texttt{alarm\_handler} 以及当前已消耗的时钟滴答数 \texttt{alarm\_ticks}。每当进程在用户态触发时钟中断（\texttt{usertrap()} 中 \texttt{which\_dev == 2}）时，将 \texttt{alarm\_ticks} 加 1；当达到 \texttt{alarm\_interval} 时，将 \texttt{p->trapframe->epc} 修改为 \texttt{p->alarm\_handler}，从而在 \texttt{prepare\_return()} 执行 \texttt{sret} 返回用户态时直接跳转至用户的 \texttt{handler} 函数。
+    \item \textbf{保存与恢复用户寄存器现场（\texttt{test1} / \texttt{test3}）}：由于用户程序是在任意指令处被时钟中断异步打断的，\texttt{handler} 的执行会覆写通用寄存器。因此在跳转到 \texttt{handler} 之前，必须将当时的 \texttt{p->trapframe} 完整备份到 \texttt{p->alarm\_trapframe} 中。当 \texttt{handler} 执行完毕并调用 \texttt{sigreturn()} 时，在 \texttt{sys\_sigreturn()} 中将 \texttt{p->alarm\_trapframe} 拷贝回 \texttt{p->trapframe}。特别地，因为 \texttt{syscall()} 会将系统调用的返回值写入 \texttt{p->trapframe->a0}，所以 \texttt{sys\_sigreturn()} 必须返回恢复后的 \texttt{p->trapframe->a0}，以保证原程序的 \texttt{a0} 寄存器不被破坏（\texttt{test3}）。
+    \item \textbf{防止处理函数重入（\texttt{test2}）}：在 \texttt{struct proc} 中维护标志位 \texttt{alarm\_goingoff}。当触发 \texttt{handler} 时将其置为 \texttt{1}，在 \texttt{alarm\_goingoff == 1} 期间忽略后续时钟中断的报警触发，直到 \texttt{sys\_sigreturn()} 被调用时再将其重置为 \texttt{0}。
+\end{enumerate}
+
+\subsection{核心代码实现}
+
+\subsubsection{进程结构体扩展与生命周期管理（\texttt{kernel/proc.h} \& \texttt{kernel/proc.c}）}
+在 \texttt{struct proc} 中添加定时器相关字段，并在 \texttt{allocproc()} 中初始化及分配备份页，在 \texttt{freeproc()} 中释放：
+\begin{lstlisting}[language=C, caption={\texttt{kernel/proc.h} 中扩展 \texttt{struct proc}}]
+struct proc {
+  // ... 原有字段 ...
+  int alarm_interval;
+  uint64 alarm_handler;
+  int alarm_ticks;
+  struct trapframe *alarm_trapframe;
+  int alarm_goingoff;
+};
+\end{lstlisting}
+
+\begin{lstlisting}[language=C, caption={\texttt{kernel/proc.c} 中 \texttt{allocproc()} 与 \texttt{freeproc()} 的初始化与释放}]
+static struct proc*
+allocproc(void)
+{
+  // ...
+  p->alarm_goingoff = 0;
+  p->alarm_handler = 0;
+  p->alarm_interval = 0;
+  p->alarm_ticks = 0;
+  if((p->alarm_trapframe = (struct trapframe *)kalloc()) == 0){
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
+  return p;
+}
+
+static void
+freeproc(struct proc *p)
+{
+  if(p->trapframe)
+    kfree((void*)p->trapframe);
+  if(p->alarm_trapframe)
+    kfree((void*)p->alarm_trapframe);
+  p->trapframe = 0;
+  p->alarm_trapframe = 0;
+  // ...
+  p->alarm_goingoff = 0;
+  p->alarm_handler = 0;
+  p->alarm_interval = 0;
+  p->alarm_ticks = 0;
+}
+\end{lstlisting}
+
+\subsubsection{实现 \texttt{sys\_sigalarm()} 与 \texttt{sys\_sigreturn()}（\texttt{kernel/sysproc.c}）}
+在完成系统调用号注册（\texttt{user/user.h}、\texttt{user/usys.pl}、\texttt{kernel/syscall.h}、\texttt{kernel/syscall.c}）后，在 \texttt{kernel/sysproc.c} 中实现两个系统调用函数：
+\begin{lstlisting}[language=C, caption={\texttt{kernel/sysproc.c} 中实现 \texttt{sys\_sigalarm} 与 \texttt{sys\_sigreturn}}]
+uint64 sys_sigalarm(void){
+  int n;
+  uint64 fn;
+  argint(0, &n);
+  argaddr(1, &fn);
+
+  myproc()->alarm_handler = fn;
+  myproc()->alarm_interval = n;
+  myproc()->alarm_ticks = 0;
+  return 0;
+}
+
+uint64 sys_sigreturn(void){
+  struct proc *p = myproc();
+  memmove(p->trapframe, p->alarm_trapframe, sizeof(struct trapframe));
+  p->alarm_goingoff = 0;
+  return p->trapframe->a0;
+}
+\end{lstlisting}
+
+\subsubsection{在 \texttt{usertrap()} 中处理时钟中断与报警触发（\texttt{kernel/trap.c}）}
+在 \texttt{kernel/trap.c} 的 \texttt{usertrap()} 中，当检测到时钟中断（\texttt{which\_dev == 2}）时，更新 \texttt{alarm\_ticks} 并在到期时备份 \texttt{trapframe}、修改 \texttt{epc}：
+\begin{lstlisting}[language=C, caption={\texttt{kernel/trap.c} 中 \texttt{usertrap()} 定时器触发逻辑}]
+  // give up the CPU if this is a timer interrupt.
+  if(which_dev == 2){
+    if(p->alarm_interval > 0 && p->alarm_goingoff == 0){
+      p->alarm_ticks++;
+      if(p->alarm_ticks == p->alarm_interval){
+        p->alarm_goingoff = 1;
+        p->alarm_ticks = 0;
+        *(p->alarm_trapframe) = *(p->trapframe);
+        p->trapframe->epc = p->alarm_handler;
+      }
+    }
+    yield();
+  }
+\end{lstlisting}
+
+\subsection{测试结果}
+第一阶段完成跳转逻辑后，运行 \texttt{alarmtest} 可见 \texttt{test0} 成功跳转并打印 \texttt{alarm!}（如图 \ref{fig:test0} 所示）；第二阶段完善现场保存恢复与防重入机制后，再次运行 \texttt{alarmtest}，\texttt{test0}、\texttt{test1}、\texttt{test2}、\texttt{test3} 全部顺利通过（如图 \ref{fig:alarmtest} 所示）。
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{test0.png}
+    \caption{第一阶段 \texttt{test0} 成功调用 \texttt{handler} 打印 \texttt{alarm!} 截图}
+    \label{fig:test0}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{alarmtest.png}
+    \caption{\texttt{alarmtest} 全部测试项（\texttt{test0}\textasciitilde\texttt{test3}）通过截图}
+    \label{fig:alarmtest}
+\end{figure}
+
+% ============================================================
+\section{综合评测结果（\texttt{make grade}）}
+完成所有任务并填写 \texttt{answers-traps.txt} 与 \texttt{time.txt} 后，在终端执行评测脚本 \texttt{make grade}，所有测试项（包括 \texttt{answers-traps.txt}、\texttt{bttest}、\texttt{alarmtest} 以及 \texttt{usertests}）均满分通过，结果如图 \ref{fig:make_grade} 所示。
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{make_grade.png}
+    \caption{\texttt{make grade} 自动评测满分通过截图}
+    \label{fig:make_grade}
+\end{figure}
+
+\end{document}
