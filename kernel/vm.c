@@ -114,6 +114,27 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
   return &pagetable[PX(0, va)];
 }
 
+int
+cowcopy(pagetable_t pagetable, uint64 va)
+{
+  pte_t *pte;
+  uint64 pa, flags;
+  char *mem;
+
+  va = PGROUNDDOWN(va);
+  pte = walk(pagetable, va, 0);
+  if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_COW) == 0)
+    return -1;
+  if((mem = kalloc()) == 0)
+    return -1;                       // PTE left untouched, so failure is safe
+  pa = PTE2PA(*pte);
+  flags = PTE_FLAGS(*pte);
+  memmove(mem, (char*)pa, PGSIZE);
+  *pte = PA2PTE((uint64)mem) | (flags & ~PTE_COW) | PTE_W;
+  kfree((void*)pa);                  // drop this process's reference to the old page
+  return 0;
+}
+
 // Look up a virtual address, return the physical address,
 // or 0 if not mapped.
 // Can only be used to look up user pages.
@@ -299,22 +320,24 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
-      continue;   // page table entry hasn't been allocated
+      continue;
     if((*pte & PTE_V) == 0)
-      continue;   // physical page hasn't been allocated
+      continue;
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
+    // only user-writable pages become COW.  read-only text pages stay
+    // read-only, and the stack guard page (PTE_W but no PTE_U) must not
+    // be made COW either, or a write to it would never kill the process.
+    if((flags & PTE_W) && (flags & PTE_U)){
+      flags = (flags & ~PTE_W) | PTE_COW;   // child: read-only + COW
+      *pte = (*pte & ~PTE_W) | PTE_COW;     // parent: keep PA/A/D, drop W, set COW
     }
+    if(mappages(new, i, PGSIZE, pa, flags) != 0)
+      goto err;
+    krefinc((void*)pa);
   }
   return 0;
 
@@ -358,10 +381,16 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
     }
 
     pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
-    if((*pte & PTE_W) == 0)
+    // a mapped-but-not-writable page is either genuinely read-only
+    // (text, stack guard) or a COW page.  only the latter may be
+    // written, and only after taking a private copy.
+    if(pte == 0 || (*pte & PTE_V) == 0)
       return -1;
-      
+    if((*pte & PTE_W) == 0){
+      if((*pte & PTE_COW) == 0 || cowcopy(pagetable, va0) < 0)
+        return -1;
+      pa0 = PTE2PA(*pte);        // cowcopy replaced the PTE; re-read the address
+    }
     n = PGSIZE - (dstva - va0);
     if(n > len)
       n = len;
@@ -453,20 +482,30 @@ uint64
 vmfault(pagetable_t pagetable, uint64 va, int read)
 {
   uint64 mem;
+  pte_t *pte;
   struct proc *p = myproc();
 
-  if (va >= p->sz)
+  if(va >= p->sz)
     return 0;
   va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
-    return 0;
+  pte = walk(pagetable, va, 0);
+
+  if(pte && (*pte & PTE_V)){
+    if((*pte & PTE_W) == 0 && (*pte & PTE_COW) && read == 0){
+      if(cowcopy(pagetable, va) < 0)
+        return 0;                  // out of memory: usertrap will kill us
+      return PTE2PA(*pte);         // the freshly copied page
+    }
+    return 0;                      // read fault, or a genuinely read-only page
   }
-  mem = (uint64) kalloc();
+
+  // not mapped: fall through to the lazy-allocation path
+  mem = (uint64)kalloc();
   if(mem == 0)
     return 0;
-  memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
-    kfree((void *)mem);
+  memset((void*)mem, 0, PGSIZE);
+  if(mappages(pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0){
+    kfree((void*)mem);
     return 0;
   }
   return mem;
