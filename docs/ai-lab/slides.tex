@@ -63,9 +63,9 @@
     \toprule
     实验阶段 & 有效代码行 & AI 直接生成 \\
     \midrule
-    Lab 1--2 用户态/系统调用 & 269 & 约 70\% \\
-    Lab 3--5 页表/陷入/COW   & 400 & 约 55\% \\
-    Lab 6 多核锁与原子操作    & 71  & 约 60\% \\
+    Lab 1--2 用户态/系统调用 & 269 & 约 10\% \\
+    Lab 3--5 页表/陷入/COW   & 400 & 约 10\% \\
+    Lab 6 多核锁与原子操作    & 71  & 约 10\% \\
     本次 AI-Lab 内核重构      & 1050 & 约 75\% \\
     \bottomrule
   \end{tabular}
@@ -73,8 +73,9 @@
   \vspace{1.2em}
   \begin{minipage}{0.82\textwidth}
     \small
-    前六次约 \textbf{60\%} 代码由 AI 辅助，集中在样板与调试；\\
-    本次刻意切换为 \textbf{AI 主导编码}，我专注定义不变量与验证。
+    前六次均为\textbf{自己先写、AI 只做 debug}，直接生成约 \textbf{10\%}；\\
+    本次 AI-Lab 按要求转为 \textbf{AI 主导生成}，约占 \textbf{75\%}。\\
+    按行加权，全学期约 \textbf{48\%}，且绝大部分集中在本周。
   \end{minipage}
 \end{frame}
 
