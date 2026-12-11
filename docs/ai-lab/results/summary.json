@@ -6,7 +6,7 @@
       "misses": 1355,
       "disk_reads": 1355,
       "lock_tas": 0,
-      "us": 3422301,
+      "us": 3548982,
       "hit_pct": 54.83
     },
     "2": {
@@ -15,7 +15,7 @@
       "misses": 2298,
       "disk_reads": 2298,
       "lock_tas": 0,
-      "us": 5055809,
+      "us": 5420605,
       "hit_pct": 36.17
     },
     "3": {
@@ -24,7 +24,7 @@
       "misses": 720,
       "disk_reads": 720,
       "lock_tas": 0,
-      "us": 1470112,
+      "us": 1581795,
       "hit_pct": 0.0
     },
     "4": {
@@ -32,8 +32,8 @@
       "hits": 2648,
       "misses": 552,
       "disk_reads": 552,
-      "lock_tas": 952,
-      "us": 1248451,
+      "lock_tas": 1257,
+      "us": 1240147,
       "hit_pct": 82.75
     }
   },
@@ -44,7 +44,7 @@
       "misses": 1037,
       "disk_reads": 1037,
       "lock_tas": 0,
-      "us": 2709533,
+      "us": 3020807,
       "hit_pct": 65.43
     },
     "2": {
@@ -53,7 +53,7 @@
       "misses": 1625,
       "disk_reads": 1625,
       "lock_tas": 0,
-      "us": 3881204,
+      "us": 5130484,
       "hit_pct": 54.86
     },
     "3": {
@@ -62,17 +62,17 @@
       "misses": 720,
       "disk_reads": 720,
       "lock_tas": 0,
-      "us": 1437998,
+      "us": 1533346,
       "hit_pct": 0.0
     },
     "4": {
       "ops": 3200,
-      "hits": 2645,
-      "misses": 555,
-      "disk_reads": 555,
-      "lock_tas": 1125,
-      "us": 1204520,
-      "hit_pct": 82.66
+      "hits": 2643,
+      "misses": 557,
+      "disk_reads": 557,
+      "lock_tas": 482,
+      "us": 1349190,
+      "hit_pct": 82.59
     }
   },
   "s3fifo10": {
@@ -82,17 +82,17 @@
       "misses": 969,
       "disk_reads": 969,
       "lock_tas": 0,
-      "us": 2656017,
+      "us": 2880487,
       "hit_pct": 67.7
     },
     "2": {
       "ops": 3600,
-      "hits": 1963,
-      "misses": 1637,
-      "disk_reads": 1637,
+      "hits": 1957,
+      "misses": 1643,
+      "disk_reads": 1643,
       "lock_tas": 0,
-      "us": 4253131,
-      "hit_pct": 54.53
+      "us": 4388265,
+      "hit_pct": 54.36
     },
     "3": {
       "ops": 720,
@@ -100,17 +100,17 @@
       "misses": 329,
       "disk_reads": 329,
       "lock_tas": 0,
-      "us": 811316,
+      "us": 794969,
       "hit_pct": 54.31
     },
     "4": {
       "ops": 3200,
-      "hits": 2626,
-      "misses": 574,
-      "disk_reads": 574,
-      "lock_tas": 3055,
-      "us": 1356888,
-      "hit_pct": 82.06
+      "hits": 2602,
+      "misses": 598,
+      "disk_reads": 598,
+      "lock_tas": 9925,
+      "us": 1416775,
+      "hit_pct": 81.31
     }
   },
   "s3fifo20": {
@@ -120,35 +120,35 @@
       "misses": 1028,
       "disk_reads": 1028,
       "lock_tas": 0,
-      "us": 2899858,
+      "us": 2920405,
       "hit_pct": 65.73
     },
     "2": {
       "ops": 3600,
-      "hits": 1865,
-      "misses": 1735,
-      "disk_reads": 1735,
+      "hits": 1868,
+      "misses": 1732,
+      "disk_reads": 1732,
       "lock_tas": 0,
-      "us": 4337677,
-      "hit_pct": 51.81
+      "us": 4664233,
+      "hit_pct": 51.89
     },
     "3": {
       "ops": 720,
-      "hits": 313,
-      "misses": 407,
-      "disk_reads": 407,
+      "hits": 380,
+      "misses": 340,
+      "disk_reads": 340,
       "lock_tas": 0,
-      "us": 919222,
-      "hit_pct": 43.47
+      "us": 965619,
+      "hit_pct": 52.78
     },
     "4": {
       "ops": 3200,
-      "hits": 2662,
-      "misses": 538,
-      "disk_reads": 538,
-      "lock_tas": 2475,
-      "us": 1254668,
-      "hit_pct": 83.19
+      "hits": 2657,
+      "misses": 543,
+      "disk_reads": 543,
+      "lock_tas": 4232,
+      "us": 1232486,
+      "hit_pct": 83.03
     }
   }
 }

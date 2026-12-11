@@ -94,11 +94,16 @@ def diskread_reduction(summary):
         bars = ax.bar(offs, vals, width, label=POLICY_LABEL[pol],
                       color=POLICY_COLOR[pol])
         for b, v in zip(bars, vals):
-            ax.text(b.get_x() + b.get_width() / 2,
-                    b.get_height() + (1.0 if v >= 0 else -3.2),
-                    (f"{v:+.0f}%" if v < 0 else f"{v:.0f}%"),
-                    ha="center", fontsize=7)
+            if v >= 0:
+                ax.text(b.get_x() + b.get_width() / 2, v + 1.0,
+                        f"{v:.0f}%", ha="center", va="bottom", fontsize=7)
+            else:
+                # put the label just inside the (small) negative bar
+                ax.text(b.get_x() + b.get_width() / 2, v + 0.6,
+                        f"{v:.0f}%", ha="center", va="bottom", fontsize=7)
     ax.axhline(0, color="black", linewidth=0.8)
+    lo = min(0, min(ax.get_ylim()))
+    ax.set_ylim(lo - 4, ax.get_ylim()[1])
     ax.set_xticks(x)
     ax.set_xticklabels([WORKLOAD_LABEL[w] for w in workloads])
     ax.set_ylabel("Disk read reduction vs LRU (%)")
