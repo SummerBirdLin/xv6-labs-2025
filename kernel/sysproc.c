@@ -4,6 +4,10 @@
 #include "defs.h"
 #include "memlayout.h"
 #include "spinlock.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
+#include "buf.h"
 #include "proc.h"
 #ifdef PGTBL_SOL
 #include "riscv.h"
@@ -157,3 +161,95 @@ sys_cpupin(void)
   return 0;
 }
 #endif
+
+// AI-Lab buffer cache probes.
+uint64
+sys_bcachestats(void)
+{
+  uint64 addr;
+  argaddr(0, &addr);
+  return bcache_stat_copyout(addr);
+}
+
+// cacheopen(path): pin the named file's inode in the probe table and
+// return a small handle.  Doing namei once instead of per read keeps
+// directory-block and inode-block traffic out of the cache counters.
+uint64
+sys_cacheopen(void)
+{
+  char path[MAXPATH];
+  uint64 addr;
+
+  argaddr(0, &addr);
+  if(fetchstr(addr, path, MAXPATH) < 0)
+    return -1;
+  return bcache_open(path);
+}
+
+uint64
+sys_cachereset(void)
+{
+  bcache_reset_stats();
+  return 0;
+}
+
+// bcacheread(handle, blockno, buf): read one block of a file opened
+// with cacheopen().  The block address was resolved at cacheopen()
+// time, so this performs exactly one bget()/brelse() pair through the
+// ordinary buffer-cache path.
+uint64
+sys_bcacheread(void)
+{
+  int handle, blockno, n = -1;
+  uint64 ubuf;
+  uint dev, addr;
+
+  argint(0, &handle);
+  argint(1, &blockno);
+  argaddr(2, &ubuf);
+  dev = bcache_probe_dev(handle);
+  addr = bcache_probe_addr(handle, blockno);
+  if(dev == 0 || addr == 0)
+    return -1;
+  struct buf *bp = bread(dev, addr);
+  if(either_copyout(1, ubuf, bp->data, BSIZE) != -1)
+    n = BSIZE;
+  brelse(bp);
+  return n;
+}
+
+// bcachewrite(handle, blockno, buf): overwrite one block through the
+// logging path, so a write workload also exercises the buffer cache.
+uint64
+sys_bcachewrite(void)
+{
+  int handle, blockno, n = -1;
+  uint64 ubuf;
+  uint dev, addr;
+
+  argint(0, &handle);
+  argint(1, &blockno);
+  argaddr(2, &ubuf);
+  dev = bcache_probe_dev(handle);
+  addr = bcache_probe_addr(handle, blockno);
+  if(dev == 0 || addr == 0)
+    return -1;
+  begin_op();
+  {
+    struct buf *bp = bread(dev, addr);
+    if(either_copyin(bp->data, 1, ubuf, BSIZE) != -1){
+      log_write(bp);
+      n = BSIZE;
+    }
+    brelse(bp);
+  }
+  end_op();
+  return n;
+}
+
+// High-resolution wall clock (RISC-V "time" CSR, ~10 MHz under QEMU).
+uint64
+sys_rtime(void)
+{
+  return r_time();
+}

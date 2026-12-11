@@ -37,3 +37,10 @@
 #define SYS_kpgtbl    34
 #define SYS_rwlktest  35
 #define SYS_cpupin    36
+// AI-Lab buffer cache probes
+#define SYS_bcachestats 37
+#define SYS_cacheopen   38
+#define SYS_cachereset  39
+#define SYS_bcacheread  40
+#define SYS_bcachewrite 41
+#define SYS_rtime       42

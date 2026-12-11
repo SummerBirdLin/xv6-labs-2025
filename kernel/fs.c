@@ -442,6 +442,14 @@ bmap(struct inode *ip, uint bn)
   panic("bmap: out of range");
 }
 
+// AI-Lab: non-static wrapper so bio.c's cacheaddr probe can resolve a
+// logical block number to a physical block without duplicating bmap.
+uint
+bmap_public(struct inode *ip, uint bn)
+{
+  return bmap(ip, bn);
+}
+
 // Truncate inode (discard contents).
 // Caller must hold ip->lock.
 void

@@ -45,6 +45,22 @@ int rwlktest(void);
 int cpupin(int);
 #endif
 
+// AI-Lab buffer cache probes
+struct bcache_stat {
+  uint64 hits;
+  uint64 misses;
+  uint64 disk_reads;
+  uint64 disk_writes;
+  uint64 lock_tas;
+  uint64 nbuf;
+};
+int bcachestats(struct bcache_stat*);
+int cacheopen(char*);
+int cachereset(void);
+int bcacheread(int, int, void*);
+int bcachewrite(int, int, void*);
+uint64 rtime(void);
+
 // ulib.c
 int stat(const char*, struct stat*);
 char* strcpy(char*, const char*);

@@ -256,7 +256,8 @@ ifeq ($(LAB),lock)
 UPROGS += \
 	$U/_kalloctest\
 	$U/_stats\
-	$U/_rwlktest
+	$U/_rwlktest\
+	$U/_cachebench
 endif
 
 ifeq ($(LAB),fs)
@@ -283,6 +284,10 @@ ifeq ($(LAB),util)
 endif
 ifeq ($(LAB),syscall)
 	UEXTRA += user/exec.sh
+endif
+ifeq ($(LAB),lock)
+	UEXTRA += user/hot.dat
+	UEXTRA += user/cold.dat
 endif
 
 fs.img: mkfs/mkfs README $(UEXTRA) $(UPROGS)

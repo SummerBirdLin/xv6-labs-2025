@@ -23,6 +23,16 @@ void            brelse(struct buf*);
 void            bwrite(struct buf*);
 void            bpin(struct buf*);
 void            bunpin(struct buf*);
+// AI-Lab buffer cache probes
+int             bcache_stat_copyout(uint64);
+void            bcache_reset_stats(void);
+int             bcache_open(char*);
+uint            bcache_probe_addr(int, int);
+uint            bcache_probe_dev(int);
+void            bcache_note_diskrw(int);
+
+// fs.c
+uint            bmap_public(struct inode*, uint);
 
 // console.c
 void            consoleinit(void);

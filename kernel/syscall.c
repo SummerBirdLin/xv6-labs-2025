@@ -118,6 +118,13 @@ extern uint64 sys_kpgtbl(void);
 #ifdef LAB_LOCK
 extern uint64 sys_cpupin(void);
 #endif
+// AI-Lab buffer cache probes
+extern uint64 sys_bcachestats(void);
+extern uint64 sys_cacheopen(void);
+extern uint64 sys_cachereset(void);
+extern uint64 sys_bcacheread(void);
+extern uint64 sys_bcachewrite(void);
+extern uint64 sys_rtime(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -157,6 +164,13 @@ static uint64 (*syscalls[])(void) = {
 [SYS_rwlktest] sys_rwlktest,
 [SYS_cpupin] sys_cpupin,
 #endif
+// AI-Lab buffer cache probes
+[SYS_bcachestats] sys_bcachestats,
+[SYS_cacheopen] sys_cacheopen,
+[SYS_cachereset] sys_cachereset,
+[SYS_bcacheread] sys_bcacheread,
+[SYS_bcachewrite] sys_bcachewrite,
+[SYS_rtime] sys_rtime,
 };
 
 

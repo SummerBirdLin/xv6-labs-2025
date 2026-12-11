@@ -239,6 +239,8 @@ virtio_disk_rw(struct buf *b, int write)
 {
   uint64 sector = b->blockno * (BSIZE / 512);
 
+  bcache_note_diskrw(write);
+
   acquire(&disk.vdisk_lock);
 
 #ifdef LAB_LOCK
