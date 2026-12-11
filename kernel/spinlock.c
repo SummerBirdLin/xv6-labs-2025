@@ -121,32 +121,54 @@ release(struct spinlock *lk)
 }
 
 #ifdef LAB_LOCK
+#define WRITER_ACTIVE   (1ULL << 63)
+#define WAIT_WRITER_ONE (1ULL << 32)
+#define READER_MASK     0xFFFFFFFFULL
+
 static void
 read_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
+  uint64 s = __atomic_load_n(&rwlk->state, __ATOMIC_RELAXED);
+  for (;;) {
+    if ((s >> 32) != 0) {
+      s = __atomic_load_n(&rwlk->state, __ATOMIC_RELAXED);
+      continue;
+    }
+    if (__atomic_compare_exchange_n(&rwlk->state, &s, s + 1,
+                                    1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+      return;
+    }
+  }
 }
 
 static void
 read_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  release(&rwlk->l);
+  __atomic_fetch_sub(&rwlk->state, 1, __ATOMIC_RELEASE);
 }
 
 static void
 write_acquire_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  acquire(&rwlk->l);
+  __atomic_fetch_add(&rwlk->state, WAIT_WRITER_ONE, __ATOMIC_RELAXED);
+  uint64 s = __atomic_load_n(&rwlk->state, __ATOMIC_RELAXED);
+  for (;;) {
+    if ((s & WRITER_ACTIVE) != 0 || (s & READER_MASK) != 0) {
+      s = __atomic_load_n(&rwlk->state, __ATOMIC_RELAXED);
+      continue;
+    }
+    uint64 desired = (s - WAIT_WRITER_ONE) | WRITER_ACTIVE;
+    if (__atomic_compare_exchange_n(&rwlk->state, &s, desired,
+                                    1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+      return;
+    }
+  }
 }
 
 static void
 write_release_inner(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  release(&rwlk->l);
+  __atomic_fetch_and(&rwlk->state, ~WRITER_ACTIVE, __ATOMIC_RELEASE);
 }
 
 void
@@ -180,8 +202,7 @@ write_release(struct rwspinlock *rwlk)
 void
 initrwlock(struct rwspinlock *rwlk)
 {
-  // Replace this with your implementation.
-  initlock(&rwlk->l, "rwlk");
+  rwlk->state = 0;
 }
 
 // Test rwspinlock implementation.

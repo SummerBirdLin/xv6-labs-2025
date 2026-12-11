@@ -27,3 +27,5 @@ barrier
 *.pcap
 TAGS
 /fs.img.bk
+.vscode/
+__pycache__/

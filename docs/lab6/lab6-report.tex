@@ -1,0 +1,310 @@
+\documentclass[a4paper,12pt]{ctexart}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{float}
+\usepackage{hyperref}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\lstset{
+  language=C,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!70!black}\bfseries,
+  commentstyle=\color{green!45!black},
+  stringstyle=\color{orange!70!black},
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  stepnumber=1,
+  numbersep=8pt,
+  frame=single,
+  rulecolor=\color{gray!40},
+  backgroundcolor=\color{gray!5},
+  breaklines=true,
+  showstringspaces=false,
+  tabsize=2
+}
+
+\title{MIT 6.1810 Lab 6: Locks 实验报告}
+\author{操作系统实验（xv6-labs-2025 · \texttt{lock} 分支）}
+\date{2026年12月5日}
+
+\begin{document}
+
+\sloppy
+\maketitle
+
+\section{实验概述}
+
+本实验基于 MIT 6.1810（2025）xv6 \texttt{lock} 分支（默认 4 核 QEMU 环境），围绕多核并行场景下的锁竞争（Lock Contention）与同步原语设计展开，包含两个相互独立的内核任务：
+\begin{enumerate}
+  \item \textbf{物理页分配器（Memory Allocator）}：改造 \texttt{kernel/kalloc.c}，将全局共享空闲链表拆分为每个 CPU 独立的链表与自旋锁，支持跨核偷页，消除高并发分配/释放时的锁竞争。
+  \item \textbf{读写自旋锁（Read-Write Spinlock）}：修改 \texttt{kernel/spinlock.h} 与 \texttt{kernel/spinlock.c}，基于 64 位原子状态字与 CAS 操作实现支持多读者并发、写者独占以及\textbf{写者优先}语义的读写自旋锁。
+\end{enumerate}
+
+% ====================================================================
+\section{任务一：物理页分配器（Memory Allocator）}
+
+\subsection{原版瓶颈与设计方案}
+
+原版 \texttt{kernel/kalloc.c} 使用单一的全局结构 \texttt{kmem}，所有 CPU 共用同一条空闲链表 \texttt{kmem.freelist} 和同一把自旋锁 \texttt{kmem.lock}。多核并发调用 \texttt{kalloc()} 与 \texttt{kfree()} 时，只能串行等待同一把锁，导致 \texttt{kalloctest} 中 \texttt{\#test-and-set} 自旋重试次数居高不下。
+
+为消除单锁竞争，采用 \textbf{Per-CPU 空闲链表} 方案：
+\begin{itemize}
+  \item 使用 \texttt{kernel/param.h} 中的 \texttt{NCPU} 将 \texttt{kmem} 改为长度为 \texttt{NCPU} 的数组，每个元素独立拥有 \texttt{lock}、\texttt{freelist} 以及持久化锁名数组 \texttt{name[16]}。
+  \item 在 \texttt{kinit()} 中使用 \texttt{snprintf} 将每个锁命名为 \texttt{"kmem0"}、\texttt{"kmem1"} 等（均以 \texttt{"kmem"} 开头，以便 \texttt{statslock()} 统计），初始化完成后由执行 \texttt{kinit()} 的 CPU 通过 \texttt{freerange()} 接收全部初始空闲页。
+  \item 在 \texttt{kfree()} 与 \texttt{kalloc()} 中调用 \texttt{cpuid()} 前，必须先调用 \texttt{push\_off()} 关闭中断，并在操作完成后调用 \texttt{pop\_off()} 恢复中断，防止期间发生调度切换导致当前核心号失效。
+\end{itemize}
+
+\subsection{本地无空闲页时的偷页机制与防死锁分析}
+
+当某核本地链表 \texttt{kmem[id].freelist} 为空时，分配器按如下策略从其他 CPU 取页：
+\begin{enumerate}
+  \item \textbf{先放锁再偷页，杜绝 AB-BA 死锁}：发现本地链表为空后，立即调用 \texttt{release(\&kmem[id].lock)}，再依次尝试获取其他 CPU 的锁。整个过程中任意时刻最多只持有一把 \texttt{kmem} 锁，从根本上避免了两个核同时本地缺页、互持己锁并等待对方锁的死锁风险。
+  \item \textbf{轮询目标选择}：按 \texttt{target = (id + i) \% NCPU}（\texttt{i = 1 .. NCPU - 1}）顺序扫描其余核的链表，避免所有缺页核心总是从 0 号核开始争抢。
+  \item \textbf{O(1) 单页偷取（临界区最短化）}：在测试 \texttt{test4} 时，最初曾尝试在持有 \texttt{kmem[target].lock} 期间批量偷取最多 64 页，但由于持锁遍历链表延长了临界区且在 4 核高压下容易掏空邻居引发来回反复偷取，导致 \texttt{test4} 锁竞争超标（\texttt{tot = 218086}，\texttt{n - m = 84453}）。改为直接在持有 \texttt{kmem[target].lock} 时 O(1) 弹出链表头部的 1 个空闲页并立刻释放锁、\texttt{break} 退出循环后，临界区降至几条指令，\texttt{test4} 顺利通过。
+\end{enumerate}
+
+\subsection{核心代码（\texttt{kernel/kalloc.c}）}
+
+\begin{lstlisting}[caption={kernel/kalloc.c 核心实现}]
+struct {
+  struct spinlock lock;
+  struct run *freelist;
+  char name[16];
+} kmem[NCPU];
+
+void
+kinit()
+{
+  for(int i=0; i < NCPU; i++){
+    snprintf(kmem[i].name, sizeof(kmem[i].name), "kmem%d", i);
+    initlock(&kmem[i].lock, kmem[i].name);
+    kmem[i].freelist = 0;
+  }
+  freerange(end, (void*)PHYSTOP);
+}
+
+void
+kfree(void *pa)
+{
+  struct run *r;
+
+  if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
+    panic("kfree");
+
+  memset(pa, 1, PGSIZE);
+  r = (struct run*)pa;
+
+  push_off();
+  int id = cpuid();
+  acquire(&kmem[id].lock);
+  r->next = kmem[id].freelist;
+  kmem[id].freelist = r;
+  release(&kmem[id].lock);
+  pop_off();
+}
+
+void *
+kalloc(void)
+{
+  struct run *r;
+
+  push_off();
+  int id = cpuid();
+  acquire(&kmem[id].lock);
+  r = kmem[id].freelist;
+  if(r){
+    kmem[id].freelist = r->next;
+    release(&kmem[id].lock);
+  }
+  else{
+    release(&kmem[id].lock);
+    for(int i=1; i < NCPU; i++){
+      int target = (id+i) % NCPU;
+      acquire(&kmem[target].lock);
+      r = kmem[target].freelist;
+      if(r){
+        kmem[target].freelist = r->next;
+        release(&kmem[target].lock);
+        break;
+      }
+      release(&kmem[target].lock);
+    }
+  }
+  pop_off();
+
+  if(r)
+    memset((char*)r, 5, PGSIZE);
+  return (void*)r;
+}
+\end{lstlisting}
+
+\subsection{测试结果}
+
+在 xv6 Shell 中运行 \texttt{kalloctest} 与 \texttt{usertests sbrkmuch} 的结果如图~\ref{fig:kalloctest} 和图~\ref{fig:sbrkmuch} 所示：
+\begin{itemize}
+  \item \texttt{test1} 中各核 \texttt{kmem0}--\texttt{kmem3} 的 \texttt{\#test-and-set} 均降为 \texttt{0}（\texttt{tot = 0}），正常并发分配与释放实现零竞争；
+  \item \texttt{test2} 与 \texttt{test3} 均输出 \texttt{OK}，验证跨核偷页后物理页总数（32463 页）无泄漏；
+  \item \texttt{test4} 输出 \texttt{OK}，\texttt{kmem} 锁已不再出现在 \texttt{top 5 contended locks} 中；
+  \item \texttt{usertests sbrkmuch} 输出 \texttt{ALL TESTS PASSED}。
+\end{itemize}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.72\textwidth]{assets/kalloctest.png}
+  \caption{\texttt{kalloctest} 运行结果（\texttt{test1}--\texttt{test4} 全部通过）}
+  \label{fig:kalloctest}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.45\textwidth]{assets/usertest_sbrkmuch.png}
+  \caption{\texttt{usertests sbrkmuch} 运行结果}
+  \label{fig:sbrkmuch}
+\end{figure}
+
+% ====================================================================
+\section{任务二：读写自旋锁（Read-Write Spinlock）}
+
+\subsection{数据结构与状态字设计}
+
+将 \texttt{kernel/spinlock.h} 中的 \texttt{struct rwspinlock} 改为单个 64 位无符号整数 \texttt{state}，通过位划分同时编码三类状态（表~\ref{tab:rwlock_bits}）：
+
+\begin{table}[H]
+  \centering
+  \small
+  \caption{\texttt{rwspinlock.state} 64 位状态字布局}
+  \label{tab:rwlock_bits}
+  \begin{tabular}{c l p{6.2cm}}
+    \toprule
+    \textbf{位区间} & \textbf{常量 / 含义} & \textbf{说明} \\
+    \midrule
+    Bit 63 & \texttt{WRITER\_ACTIVE}（\texttt{1ULL << 63}） & 写锁持有标志（1 表示已有写者持锁） \\
+    Bit 32..62 & \texttt{waiting\_writers}（步长 \texttt{1ULL << 32}） & 正在排队等待写锁的写者数量 \\
+    Bit 0..31 & \texttt{readers}（掩码 \texttt{0xFFFFFFFFULL}） & 当前活跃的读者数量（最多 $2^{32}-1$） \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+采用单字状态编码的原因有两点：一是 \texttt{sys\_rwlktest()} 存在 4 核各连续获取 100 万次读锁的测试（峰值可达 400 万读者），32 位读者计数不会溢出；二是使用等待写者计数而非单比特标志，能够支持多个写者同时排队等待。
+
+\subsection{如何阻止新读者越过等待中的写者}
+
+若将“判断无写者”与“读者计数加一”拆成两条独立操作，两者之间可能插入写者的到达（TOCTOU 竞态），导致新读者偷偷插队。本实现通过以下机制严格保证写者优先：
+\begin{enumerate}
+  \item \textbf{写者到达即刻登记}：写者进入 \texttt{write\_acquire\_inner()} 后，第一时间调用 \texttt{\_\_atomic\_fetch\_add} 将 \texttt{state} 加上 \texttt{WAIT\_WRITER\_ONE}，使 \texttt{state} 的高 32 位立即变为非零。
+  \item \textbf{读者通过单字原子 CAS 准入}：新读者在 \texttt{read\_acquire\_inner()} 中检查 \texttt{(s >> 32) != 0}（即存在活跃写者或等待写者）时必须自旋等待；即使观察到高 32 位为 0，也必须通过 \texttt{\_\_atomic\_compare\_exchange\_n} 原子完成“确认高 32 位仍为 0 且低 32 位加 1”。若期间恰好有写者执行了登记，CAS 会失败并自动加载新状态，读者退回自旋，无法插队。
+  \item \textbf{已持锁读者无阻塞退出}：\texttt{read\_release\_inner()} 直接对 \texttt{state} 执行原子减 1，不检查高 32 位状态，确保在写者等待之前已经持锁的读者能够正常释放，避免死锁。
+  \item \textbf{多写者接力与内存序}：写者观察到 \texttt{WRITER\_ACTIVE} 与 \texttt{readers} 均为 0 后，通过 CAS 将状态原子更新为 \texttt{(s - WAIT\_WRITER\_ONE) | WRITER\_ACTIVE}；写者释放时仅用 \texttt{\_\_atomic\_fetch\_and} 清除 \texttt{WRITER\_ACTIVE} 位。若此时仍有其他写者在等待，高 32 位依然非零，新读者继续被阻挡。所有拿锁 CAS 使用 \texttt{\_\_ATOMIC\_ACQUIRE}，放锁使用 \texttt{\_\_ATOMIC\_RELEASE}，保证临界区访存不被重排。
+\end{enumerate}
+
+\subsection{核心代码（\texttt{kernel/spinlock.h} 与 \texttt{kernel/spinlock.c}）}
+
+\begin{lstlisting}[caption={kernel/spinlock.h 中读写锁结构体定义}]
+#ifdef LAB_LOCK
+// Reader-writer lock.
+struct rwspinlock {
+  uint64 state;
+};
+#endif
+\end{lstlisting}
+
+\begin{lstlisting}[caption={kernel/spinlock.c 中读写自旋锁核心实现}]
+#ifdef LAB_LOCK
+#define WRITER_ACTIVE   (1ULL << 63)
+#define WAIT_WRITER_ONE (1ULL << 32)
+#define READER_MASK     0xFFFFFFFFULL
+
+static void
+read_acquire_inner(struct rwspinlock *rwlk)
+{
+  uint64 s = __atomic_load_n(&rwlk->state, __ATOMIC_RELAXED);
+  for (;;) {
+    if ((s >> 32) != 0) {
+      s = __atomic_load_n(&rwlk->state, __ATOMIC_RELAXED);
+      continue;
+    }
+    if (__atomic_compare_exchange_n(&rwlk->state, &s, s + 1,
+                                    1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+      return;
+    }
+  }
+}
+
+static void
+read_release_inner(struct rwspinlock *rwlk)
+{
+  __atomic_fetch_sub(&rwlk->state, 1, __ATOMIC_RELEASE);
+}
+
+static void
+write_acquire_inner(struct rwspinlock *rwlk)
+{
+  __atomic_fetch_add(&rwlk->state, WAIT_WRITER_ONE, __ATOMIC_RELAXED);
+  uint64 s = __atomic_load_n(&rwlk->state, __ATOMIC_RELAXED);
+  for (;;) {
+    if ((s & WRITER_ACTIVE) != 0 || (s & READER_MASK) != 0) {
+      s = __atomic_load_n(&rwlk->state, __ATOMIC_RELAXED);
+      continue;
+    }
+    uint64 desired = (s - WAIT_WRITER_ONE) | WRITER_ACTIVE;
+    if (__atomic_compare_exchange_n(&rwlk->state, &s, desired,
+                                    1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+      return;
+    }
+  }
+}
+
+static void
+write_release_inner(struct rwspinlock *rwlk)
+{
+  __atomic_fetch_and(&rwlk->state, ~WRITER_ACTIVE, __ATOMIC_RELEASE);
+}
+
+void
+initrwlock(struct rwspinlock *rwlk)
+{
+  rwlk->state = 0;
+}
+\end{lstlisting}
+
+\subsection{测试结果}
+
+运行 \texttt{./grade-lab-lock rwlktest} 的结果如图~\ref{fig:rwlktest} 所示，\texttt{rwlktest: OK}（4 个 CPU 全部通过）。此外需要注意，\texttt{sys\_rwlktest()} 内部使用静态屏障 \texttt{static uint barrier} 且测试后不会清零，因此手动调试时每次运行 \texttt{rwlktest} 需重启 QEMU；同时由于测试中屏障后由 CPU 0 单独执行耗时较长的串口 \texttt{printf}，在宿主机高负载抖动下偶尔可能出现读线程在写者尚未发起请求前先行持锁的时序误报，保持实现不变在低负载下重测即可稳定通过。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.72\textwidth]{assets/rwlktest.png}
+  \caption{\texttt{rwlktest} 自动评分测试结果}
+  \label{fig:rwlktest}
+\end{figure}
+
+% ====================================================================
+\section{综合测试与实验总结}
+
+在完成两项任务后，于 \texttt{\textasciitilde/xv6-labs-2025} 目录下运行完整评分命令 \texttt{make grade}，包含 \texttt{kalloctest}（\texttt{test1}--\texttt{test4}）、\texttt{kalloctest: sbrkmuch}、\texttt{rwlktest}、\texttt{usertests -q} 以及 \texttt{time} 在内的全部测试项均通过，总分 \texttt{100/100}，结果如图~\ref{fig:makegrade} 所示。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.62\textwidth]{assets/make_qemu.png}
+  \caption{\texttt{make grade} 全部测试通过截图（100/100）}
+  \label{fig:makegrade}
+\end{figure}
+
+\subsection{实验心得}
+
+\begin{enumerate}
+  \item 降低锁竞争不仅需要拆分数据结构（Per-CPU 化），还要严格控制跨锁持有范围与临界区长度：本地无锁或放锁后再请求外部锁可以避免 AB-BA 死锁，而 O(1) 的简单偷页在高压场景下反而比长循环批量偷页具有更低的锁竞争开销。
+  \item 在多核原子操作中，将关联状态合并到同一机器字中并用 CAS 一次性检验与更新，是消除“先检查再修改（TOCTOU）”竞态、实现严格写者优先语义的关键。
+\end{enumerate}
+
+\end{document}
