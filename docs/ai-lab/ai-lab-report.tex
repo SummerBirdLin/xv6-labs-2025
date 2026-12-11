@@ -206,9 +206,9 @@ Pin 块绝不能淘汰 & \texttt{refcnt>0} 的缓冲（含 \texttt{bpin} 固定�
 冷启动时所有缓冲区都在主链表上且 \texttt{qtype=Q\_FREE}。初版
 \texttt{s3fifo\_alloc} 直接把它们重挂到 Small 队列却未先摘除，导致链表成环、
 开机阶段即挂死。同时“插入 Small 尾部”的边界扫描写成
-\texttt{while(p->prev->qtype==Q\_MAIN)}，方向错误。修复：统一使用
-\texttt{s3fifo\_small\_append()}，以 \texttt{small\_count} 为边界精确插入，并在
-所有复用路径先 \texttt{list\_remove()}。
+\texttt{while(p->prev->qtype==Q\_MAIN)}，方向错误。修复：统一使用一个插入
+辅助函数定位 Small 段尾部，并在所有复用路径先 \texttt{list\_remove()}。
+（该辅助函数后来在 4.3 节被进一步简化，不再依赖计数器。）
 
 \subsection{故障三：S3-FIFO 的二次机会扫描上限过短（由回归测试发现）}
 
@@ -278,7 +278,7 @@ W2 KVCache 突发 & 36.2\% & \textbf{54.9\%} & 54.4\% & 51.9\% \\
 W3 循环扫描崖   & 0.0\%  & 0.0\%   & \textbf{54.3\%} & 52.8\% \\
 W4 四核并发     & \textbf{82.8\%} & 82.6\% & 81.3\% & 83.0\% \\
 \midrule
-W1 磁盘读次数   & 1355 & 1037 & \textbf{969} & 1023 \\
+W1 磁盘读次数   & 1355 & 1037 & \textbf{969} & 1028 \\
 W2 磁盘读次数   & 2298 & \textbf{1625} & 1643 & 1732 \\
 W3 磁盘读次数   & 720  & 720  & \textbf{329} & 340 \\
 \bottomrule
