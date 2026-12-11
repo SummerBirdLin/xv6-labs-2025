@@ -1,0 +1,134 @@
+\documentclass[aspectratio=169,11pt]{ctexbeamer}
+
+\usetheme{default}
+\usecolortheme{seahorse}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}[frame number]
+\setbeamertemplate{itemize items}[circle]
+
+\usepackage{booktabs}
+\usepackage{graphicx}
+
+\definecolor{accent}{HTML}{2F6DB5}
+\setbeamercolor{frametitle}{fg=accent}
+\setbeamercolor{structure}{fg=accent}
+
+\title{面向 AI 混合负载的 xv6 块缓存重构}
+\subtitle{从全局 LRU 到 S3-FIFO / SIEVE}
+\author{朱泽霖\quad 24300160024}
+\date{操作系统 AI-Lab 汇报}
+
+\begin{document}
+
+% Slide 1 (0:00–0:08)
+\begin{frame}
+  \titlepage
+\end{frame}
+
+% Slide 2 (0:08–0:55) Part 1: 挑战与收获
+\begin{frame}{Part 1 · 本学期实验：挑战与核心收获}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{六次实验满分}
+      \begin{itemize}\small
+        \item Lab1 Utilities 131/131
+        \item Lab2 Syscall 45/45
+        \item Lab3 Pgtbl 41/41
+        \item Lab4 Traps 95/95
+        \item Lab5 COW 130/130
+        \item Lab6 Locks 100/100
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.50\textwidth}
+      \textbf{两张“踩坑”记忆}
+      \begin{itemize}\small
+        \item Lab5：栈保护页若误标 COW，越界写不再被杀
+        \item Lab6：批量偷 64 页反而
+              \textbf{tot=218086} 超标；\\
+              O(1) 单页偷取才压住竞争
+      \end{itemize}
+      \vspace{0.4em}
+      \footnotesize
+      挑战不在代码行数，而在\\
+      硬件与并发的\textbf{隐形边界}。
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% Slide 3 (0:55–1:30) Part 1: AI 代码占比
+\begin{frame}{Part 1 · 全学期 AI 代码生成占比}
+  \centering
+  \vspace{0.5em}
+  \begin{tabular}{@{}lrl@{}}
+    \toprule
+    实验阶段 & 有效代码行 & AI 直接生成 \\
+    \midrule
+    Lab 1--2 用户态/系统调用 & 269 & 约 70\% \\
+    Lab 3--5 页表/陷入/COW   & 400 & 约 55\% \\
+    Lab 6 多核锁与原子操作    & 71  & 约 60\% \\
+    本次 AI-Lab 内核重构      & 1050 & 约 75\% \\
+    \bottomrule
+  \end{tabular}
+
+  \vspace{1.2em}
+  \begin{minipage}{0.82\textwidth}
+    \small
+    前六次约 \textbf{60\%} 代码由 AI 辅助，集中在样板与调试；\\
+    本次刻意切换为 \textbf{AI 主导编码}，我专注定义不变量与验证。
+  \end{minipage}
+\end{frame}
+
+% Slide 4 (1:30–2:20) Part 2: 改造与收益
+\begin{frame}{Part 2 · AI 驱动的块缓存重构与性能收益}
+  \begin{columns}[T]
+    \begin{column}{0.46\textwidth}
+      \textbf{改造}
+      \begin{itemize}\small
+        \item 全局 LRU（NBUF=30）→
+              S3-FIFO / SIEVE 可切换
+        \item 哈希桶命中路径，免链表重排
+        \item 三条内核不变量守住正确性
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.52\textwidth}
+      {\small 实测（QEMU 4 核，3--5 轮中位数）}
+      \vspace{0.3em}
+
+      \begin{tabular}{@{}lccc@{}}
+        \toprule
+        负载 & LRU & SIEVE & S3-FIFO \\
+        \midrule
+        W1 RAG 混合   & 54.8\% & 65.4\% & \textbf{67.7\%} \\
+        W2 KVCache    & 36.2\% & 54.9\% & 54.5\% \\
+        W3 循环扫描崖 & 0\%    & 0\%    & \textbf{54.3\%} \\
+        W4 四核并发   & 82.8\% & 82.7\% & 82.1\% \\
+        \bottomrule
+      \end{tabular}
+
+      \vspace{0.5em}
+      \footnotesize
+      W3：超过缓存容量的循环扫描，\\
+      论文预测 55.69\%，实测 \textbf{54.3\%}。\\
+      W1 磁盘读 \textbf{-28\%}。
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% Slide 5 (2:20–3:00) Part 2: 感悟
+\begin{frame}{Part 2 · 感悟：AI 给系统开发带来了什么}
+  \begin{enumerate}\small
+    \item \textbf{瓶颈转移}：从“写代码”转向“定义不变量、设计评测器”。\\
+          AI 第一版曾把缓冲区复用时的旧哈希桶忘记摘除，
+          直接导致 \texttt{ls} 全局挂起——根因定位仍是人的工作。
+    \item \textbf{范式演进}：Linux 已有 \texttt{cache\_ext}/\texttt{sched\_ext}
+          允许 eBPF 自定义替换策略；AI 正在把静态内核推向
+          负载感知的自适应架构。
+    \item \textbf{守住底线}：审计与形式化验证成为核心壁垒。
+  \end{enumerate}
+
+  \vspace{0.8em}
+  \centering\small
+  \textit{让 AI 写代码，让不变量与评测器守住正确性。}
+\end{frame}
+
+\end{document}

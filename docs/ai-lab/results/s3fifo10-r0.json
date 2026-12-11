@@ -1,0 +1,42 @@
+[
+  {
+    "workload": 1,
+    "ops": 3000,
+    "hits": 2029,
+    "misses": 971,
+    "disk_reads": 971,
+    "disk_writes": 0,
+    "lock_tas": 0,
+    "us": 2702556
+  },
+  {
+    "workload": 2,
+    "ops": 3600,
+    "hits": 1952,
+    "misses": 1648,
+    "disk_reads": 1648,
+    "disk_writes": 0,
+    "lock_tas": 0,
+    "us": 4253131
+  },
+  {
+    "workload": 3,
+    "ops": 720,
+    "hits": 396,
+    "misses": 324,
+    "disk_reads": 324,
+    "disk_writes": 0,
+    "lock_tas": 0,
+    "us": 791481
+  },
+  {
+    "workload": 4,
+    "ops": 3200,
+    "hits": 2537,
+    "misses": 663,
+    "disk_reads": 663,
+    "disk_writes": 0,
+    "lock_tas": 2124,
+    "us": 1400900
+  }
+]
