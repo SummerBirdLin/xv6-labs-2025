@@ -56,7 +56,8 @@ def grouped_bars(summary, metric_key, ylabel, fname, scale=1.0, title=None):
         bars = ax.bar(offs, vals, width, label=POLICY_LABEL[pol],
                       color=POLICY_COLOR[pol])
         for b, v in zip(bars, vals):
-            ax.text(b.get_x() + b.get_width() / 2, b.get_height(),
+            ax.text(b.get_x() + b.get_width() / 2,
+                    b.get_height() + (1.2 if v >= 0 else -4.2),
                     f"{v:.0f}", ha="center", va="bottom", fontsize=7)
     ax.set_xticks(x)
     ax.set_xticklabels([WORKLOAD_LABEL[w] for w in workloads])
@@ -94,7 +95,7 @@ def diskread_reduction(summary):
                       color=POLICY_COLOR[pol])
         for b, v in zip(bars, vals):
             ax.text(b.get_x() + b.get_width() / 2,
-                    b.get_height() + (0.5 if v >= 0 else -2.5),
+                    b.get_height() + (1.0 if v >= 0 else -3.2),
                     f"{v:+.0f}%", ha="center", fontsize=7)
     ax.axhline(0, color="black", linewidth=0.8)
     ax.set_xticks(x)
