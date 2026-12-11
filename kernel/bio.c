@@ -93,7 +93,6 @@ struct {
   int ghost_head;
   int ghost_count;
 
-  int small_count;      // S3-FIFO: buffers currently in the Small queue
 } bcache;
 
 // ---------------------------------------------------------------
@@ -216,7 +215,6 @@ binit(void)
   memset(bhash, 0, sizeof(bhash));
   bcache.ghost_head = 0;
   bcache.ghost_count = 0;
-  bcache.small_count = 0;
 
   // Create linked list of buffers
   bcache.head.prev = &bcache.head;
@@ -302,24 +300,19 @@ sieve_alloc(uint dev, uint blockno)
 #endif
 
 #if BCACHE_POLICY == 2
-// Append b to the end of the Small segment.  The list layout is
-// [Small ... Small][Main ... Main]; the Small segment starts right
-// after head, so its tail is the node after which the first Main
-// buffer sits (or the list tail when Main is empty).
-static void
-s3fifo_small_append(struct buf *b)
-{
-  // The first bcache.small_count nodes after head are the Small segment.
-  struct buf *p = &bcache.head;
-  for(int i = 0; i < bcache.small_count; i++)
-    p = p->next;
-  b->qtype = Q_SMALL;
-  b->next = p->next;
-  b->prev = p;
-  p->next->prev = b;
-  p->next = b;
-  bcache.small_count++;
-}
+// ---- S3-FIFO ----------------------------------------------------
+// One doubly linked list, two segments: Small (front) then Main (back).
+// Rather than trusting a counter, the segment boundary is recomputed by
+// walking the list.  NBUF is 30, so an O(NBUF) walk is free and removes
+// a whole class of "counter drifted from the list" bugs.
+//
+// Per-buffer state:
+//   qtype   Q_FREE / Q_SMALL / Q_MAIN
+//   freq    saturating 2-bit access count (only meaningful in Small)
+//
+// Invariant: every buffer is on the list exactly once, and the list is
+// [Small*][Main*].  A buffer is only ever detached immediately before
+// it is re-inserted or handed to the caller.
 
 static int
 s3fifo_small_cap(void)
@@ -332,62 +325,109 @@ s3fifo_small_cap(void)
   return n;
 }
 
-// Take the oldest Small buffer and either promote or evict it.
-// Returns a reusable buffer with refcnt == 0, or 0 if Small is all pinned.
-static struct buf*
-s3fifo_small_pop(void)
+// Count Small buffers by walking the list (source of truth).
+static int
+s3fifo_count_small(void)
 {
-  for(int scanned = 0; scanned < NBUF; scanned++){
-    if(bcache.small_count == 0)
-      return 0;
-    struct buf *b = bcache.head.next;   // oldest end == front of Small
-    if(b->qtype != Q_SMALL)
-      return 0;
+  int n = 0;
+  for(struct buf *p = bcache.head.next; p != &bcache.head; p = p->next)
+    if(p->qtype == Q_SMALL)
+      n++;
+  return n;
+}
+
+// Insert at the very front (oldest end of Small).  Not used by the
+// current admission policy but kept for experiments that admit new
+// blocks at the oldest end.
+static void __attribute__((unused))
+s3fifo_small_push_front(struct buf *b)
+{
+  b->qtype = Q_SMALL;
+  b->next = bcache.head.next;
+  b->prev = &bcache.head;
+  bcache.head.next->prev = b;
+  bcache.head.next = b;
+}
+
+// Insert at the back of the Small segment, i.e. just before the first
+// Main buffer (or at the very tail if Main is empty).
+static void
+s3fifo_small_push_back(struct buf *b)
+{
+  struct buf *p = &bcache.head;
+  while(p->next != &bcache.head && p->next->qtype == Q_SMALL)
+    p = p->next;
+  b->qtype = Q_SMALL;
+  b->next = p->next;
+  b->prev = p;
+  p->next->prev = b;
+  p->next = b;
+}
+
+// Evict one buffer from the Small segment.  Pinned buffers are rotated
+// to the back of Small; freq>0 buffers are promoted to Main; the first
+// freq==0 unpinned buffer becomes the victim.  Returns a detached
+// buffer with refcnt==0, or 0 if no Small buffer can be freed.
+static struct buf*
+s3fifo_evict_small(void)
+{
+  int scanned = 0;
+
+  // Each lap either evicts, promotes, or rotates a pinned buffer.
+  // Allow several laps: promotions shrink Small, rotations only cycle
+  // the pinned subset, so this terminates quickly in practice.
+  while(scanned++ < 3 * NBUF){
+    // Oldest Small buffer = first Q_SMALL on the list.
+    struct buf *b = bcache.head.next;
+    while(b != &bcache.head && b->qtype != Q_SMALL)
+      b = b->next;
+    if(b == &bcache.head)
+      return 0;                       // no Small segment left
+
     if(b->refcnt > 0){
-      // Pinned: rotate to the back of Small so the scan makes progress.
+      // Pinned: move to the back of Small so the scan advances.
       list_remove(b);
-      bcache.small_count--;
-      s3fifo_small_append(b);
+      s3fifo_small_push_back(b);
       continue;
     }
-    list_remove(b);
-    bcache.small_count--;
     if(b->freq > 0){
-      // Second chance: promote to Main.
-      b->qtype = Q_MAIN;
+      // Claimed a second chance: promote to Main.
       b->freq = 0;
+      list_remove(b);
+      b->qtype = Q_MAIN;
       list_push_tail(b);
       continue;
     }
-    // Demote: remember the identity, free the buffer for reuse.
+    // Genuine victim: remember its identity in the ghost queue.
     ghost_insert(b->dev, b->blockno);
+    list_remove(b);
     b->qtype = Q_FREE;
     return b;
   }
   return 0;
 }
 
-// Scan Main from oldest to newest, demoting/evicting the first
-// unpinned buffer with freq == 0.  Returns it with refcnt == 0.
+// Evict one buffer from the Main segment using the clock-like second
+// chance rule (decrement freq, rotate to the tail).  Returns a detached
+// buffer or 0.
 static struct buf*
-s3fifo_main_pop(void)
+s3fifo_evict_main(void)
 {
-  for(int scanned = 0; scanned < NBUF; scanned++){
-    struct buf *b = 0;
-    for(struct buf *p = bcache.head.next; p != &bcache.head; p = p->next)
-      if(p->qtype == Q_MAIN){
-        b = p;
-        break;
-      }
-    if(b == 0)
+  int scanned = 0;
+
+  // freq is capped at 3, so at most 3 laps over the Main segment are
+  // needed before every candidate has been decremented to zero.
+  while(scanned++ < 3 * NBUF){
+    // Oldest Main buffer.
+    struct buf *b = bcache.head.next;
+    while(b != &bcache.head && b->qtype != Q_MAIN)
+      b = b->next;
+    if(b == &bcache.head)
       return 0;
-    if(b->refcnt > 0){
-      list_remove(b);
-      list_push_tail(b);
-      continue;
-    }
-    if(b->freq > 0){
-      b->freq--;
+
+    if(b->refcnt > 0 || b->freq > 0){
+      if(b->refcnt == 0)
+        b->freq--;
       list_remove(b);
       list_push_tail(b);
       continue;
@@ -405,35 +445,43 @@ s3fifo_alloc(uint dev, uint blockno)
   struct buf *b = 0;
   int into_main = 0;
 
-  // Cold start: hand out untouched buffers first.
+  // Cold start: reuse a buffer that has never been filled.  Such a
+  // buffer is still linked, so detach it here (the evict paths below
+  // already return detached buffers).
   for(b = bcache.head.next; b != &bcache.head; b = b->next)
-    if(b->qtype == Q_FREE)
+    if(b->qtype == Q_FREE){
+      list_remove(b);
       break;
+    }
   if(b == &bcache.head)
     b = 0;
 
-  if(b == 0){
-    if(ghost_lookup(dev, blockno) >= 0){
-      ghost_remove(ghost_lookup(dev, blockno));
-      into_main = 1;              // ghost hit: admit straight to Main
-    }
-  }
+  // Ghost hit: a previously evicted block is coming back.  Admit it
+  // straight to Main instead of restarting in Small.
+  if(b == 0 && ghost_lookup(dev, blockno) >= 0)
+    into_main = 1;
 
   if(b == 0){
-    if(bcache.small_count >= s3fifo_small_cap())
-      b = s3fifo_small_pop();
+    // Keep Small at its target size by evicting from it; otherwise take
+    // from Main.  Both fall back to the other when they come up empty,
+    // so the only way to fail is if every buffer is pinned.
+    if(s3fifo_count_small() >= s3fifo_small_cap())
+      b = s3fifo_evict_small();
     else
-      b = s3fifo_main_pop();
+      b = s3fifo_evict_main();
     if(b == 0)
-      b = s3fifo_small_pop();
+      b = s3fifo_evict_main();
     if(b == 0)
-      b = s3fifo_main_pop();
+      b = s3fifo_evict_small();
   }
   if(b == 0)
-    return 0;
+    return 0;                         // caller panics; all NBUF pinned
 
-  bhash_remove(b);              // drop the old (dev, blockno) bucket entry
-  list_remove(b);               // detach from wherever it currently sits
+  if(into_main)
+    ghost_remove(ghost_lookup(dev, blockno));
+
+  // b is detached and Q_FREE at this point.
+  bhash_remove(b);
   b->dev = dev;
   b->blockno = blockno;
   b->valid = 0;
@@ -444,7 +492,7 @@ s3fifo_alloc(uint dev, uint blockno)
     b->qtype = Q_MAIN;
     list_push_tail(b);
   } else {
-    s3fifo_small_append(b);
+    s3fifo_small_push_back(b);
   }
   return b;
 }

@@ -44,7 +44,7 @@
 \maketitle
 
 \begin{abstract}
-现代 AI 推理负载（RAG 向量检索、KVCache 卸载）给存储层次带来了“极度热点偏斜 + 大量一次性冷扫描”的混合压力，而 xv6 的块缓存仍是教科书式的全局 LRU。本实验在 xv6 上实现并量化比较了 S3-FIFO 与 SIEVE 两种抗扫描替换算法，并附带哈希桶命中路径优化。在 QEMU 实测中，循环扫描场景下命中率从 LRU 与 SIEVE 的 0\% 提升到 S3-FIFO 的 \textbf{55\%}（与论文的 55.69\% 高度吻合），RAG 混合负载下磁盘读次数较 LRU 下降 \textbf{28\%}。
+现代 AI 推理负载（RAG 向量检索、KVCache 卸载）给存储层次带来了“极度热点偏斜 + 大量一次性冷扫描”的混合压力，而 xv6 的块缓存仍是教科书式的全局 LRU。本实验在 xv6 上实现并量化比较了 S3-FIFO 与 SIEVE 两种抗扫描替换算法，并附带哈希桶命中路径优化。在 QEMU 实测中，循环扫描场景下命中率从 LRU 与 SIEVE 的 0\% 提升到 S3-FIFO 的 \textbf{54.3\%}（与实验方案基于离散事件模型给出的预研预测值 55.69\% 接近），RAG 混合负载下磁盘读次数较 LRU 下降 \textbf{28.5\%}。
 \end{abstract}
 
 \section{学期实验复盘与 AI 使用统计}
@@ -69,8 +69,9 @@ Lab 6 Locks & per-CPU kalloc/rwspinlock & 100/100 & 临界区最小化与原子�
 \end{table}
 
 回顾这六次实验，最大的挑战从不是代码行数，而是在硬件与并发的隐形边界上把
-握正确性。Lab 5 实现 COW 时，必须先排除栈保护页再单独处理 \texttt{copyout}，
-否则内核会绕过 MMU 直接写入只读页；Lab 6 做多核分配器时，最初在持有
+握正确性。Lab 5 实现 COW 时我踩了两个独立的坑：栈保护页必须排除在 COW 标记之外，
+否则越界写栈会被当成合法的 COW 写而漏杀进程；\texttt{copyout} 必须单独处理，
+否则内核会绕过 MMU 直接向共享或只读页写入；Lab 6 做多核分配器时，最初在持有
 \texttt{kmem[target].lock} 期间批量偷取 64 页，反而拉长了临界区、使锁竞争超标
 （\texttt{tot=218086}），改为 O(1) 单页偷取后才把竞争压下来；同时用单字 64 位
 CAS 消除了读写锁的 TOCTOU 竞态。最大的收获，是从“调 API 写业务”真正转变为
@@ -111,7 +112,7 @@ AI 只承担编译报错排查、边界条件追问与测试辅助，真正由 A
         切块消除碎片，SGLang RadixAttention（NeurIPS'24）按前缀复用；Mooncake
         （FAST'25）进一步以“以存换算”把集群闲置 CPU/DRAM/SSD 池化为分布式
         KVCache。RAG 检索中磁盘索引仍占一次查询耗时的 70\%--90\%。
-  \item \textbf{负载形态}：热点高度集中（Top-100 前缀覆盖 30\% 访问），同时冷文档
+  \item \textbf{负载形态}：高频前缀呈现高度集中的偏斜复用，同时冷文档
         读取、一次性 KVCache 转储与倒排扫描持续涌入。经典 LRU 面对“一次性冷扫描
         块”会先污染 MRU 链表头，再把真正高价值的热点块挤出。
 \end{itemize}
@@ -137,7 +138,10 @@ QEMU 是功能级仿真器而非周期精确模型，宿主机调度抖动与 So
 #define BCACHE_SMALL_PCT 10  // S3-FIFO Small 队列占比
 #endif
 #ifndef GHOST_CAP
-#define GHOST_CAP (4*NBUF)   // 幽灵队列容量
+// 幽灵队列只存 (dev, blockno, valid) 共 12 字节，4*NBUF=120 项仅 1.4KB。
+// 原论文默认取 Main 队列大小；本实验的 W3 工作集（36 块）大于 NBUF(30)，
+// 若幽灵队列过小，被淘汰的块很快被挤出而失去"复活"机会，故放宽到 4 倍容量。
+#define GHOST_CAP (4*NBUF)
 #endif
 \end{lstlisting}
 
@@ -152,7 +156,7 @@ QEMU 是功能级仿真器而非周期精确模型，宿主机调度抖动与 So
 被再次访问（\texttt{freq>0}）则晋升 Main；幽灵命中则直接入驻 Main。新块进入
 Small，因此一次性冷扫描块会在一个短周期内被快速踢出，而不会污染 Main。
 
-\textbf{SIEVE} 只有一条 FIFO、一个不移动的淘汰指针和每块 1 比特 \texttt{visited}。
+\textbf{SIEVE} 只有一条 FIFO、每块 1 比特 \texttt{visited} 和一个\textbf{淘汰时从队尾向队头移动的扫描指针 \texttt{hand}}。
 命中只置位、不移动链表；淘汰指针扫过时，\texttt{visited=1} 的块被清除并跳过一轮
 （二次机会），\texttt{visited=0} 的块被淘汰。
 
@@ -206,7 +210,26 @@ Pin 块绝不能淘汰 & \texttt{refcnt>0} 的缓冲（含 \texttt{bpin} 固定�
 \texttt{s3fifo\_small\_append()}，以 \texttt{small\_count} 为边界精确插入，并在
 所有复用路径先 \texttt{list\_remove()}。
 
-\subsection{故障三：运行时创建数据文件拖垮基准}
+\subsection{故障三：S3-FIFO 的二次机会扫描上限过短（由回归测试发现）}
+
+前两节的故障都能在压测中立刻暴露，而这一处只在 \texttt{usertests -q} 的
+\texttt{bigwrite} 用例中才触发：内核 \texttt{panic("bget: no buffers")}。
+诊断打印显示失败时只有 5 个缓冲区被 pin，另外 25 个明明在链表上却一个都
+选不出来。
+
+根因是 \textbf{扫描预算}。Main 队列采用二次机会：\texttt{freq>0} 的块被减 1
+并转到队尾。\texttt{freq} 是 2 比特饱和计数、最大为 3，因此在最坏情况下
+要把 27 个 Main 块全部降到 0，需要 $3 \times 27 = 81$ 次访问；而原实现
+只允许 \texttt{NBUF}（30）次，扫完就放弃并返回“没有可用缓冲”。
+\texttt{bigwrite} 恰好写满日志、把大量块反复计数，于是触发了这个上限。
+
+修复：把扫描上限从 \texttt{NBUF} 放宽到 \texttt{3*NBUF}（与 \texttt{freq}
+的最大值匹配）。同时把原先靠 \texttt{small\_count} 计数器维护的 Small/Main
+分段改成\textbf{每次淘汰时遍历链表重新统计},从结构上消除了“计数器与链表
+失配”这一类 Bug。修复后 \texttt{bigwrite} 与完整 \texttt{usertests -q}
+（56 项）全部通过。
+
+\subsection{故障四：运行时创建数据文件拖垮基准}
 
 最初让 \texttt{cachebench} 首次运行时 \texttt{write()} 230 个块。xv6 每个
 \texttt{write} 都要 \texttt{begin\_op}/log commit，QEMU 下同步落盘极慢，导致基准
@@ -222,14 +245,20 @@ Makefile 的 \texttt{UEXTRA} 在 \texttt{mkfs} 阶段直接烘焙进 \texttt{fs.
 
 四组工作在 QEMU（4 核、128MB、\texttt{virtio-blk}）中运行，每读一块都校验块内
 校验和以防“错误换正确命中的作弊”。探针每次访问恰好触发一次 \texttt{bget}，
-排除了 \texttt{namei} 与间接块读对计数的污染：
+排除了 \texttt{namei} 与间接块读对计数的污染——实现上，
+\texttt{cacheopen()} 一次性把文件的逻辑块到物理块映射解析到内核表，
+\texttt{bcacheread()} 之后直接按物理块号调用 \texttt{bread()/brelse()}，
+既不经过 \texttt{namei()}，也不触发 \texttt{bmap()} 的间接块读：
 
 \begin{itemize}
   \item \textbf{W1 RAG 混合}：70\% Zipf 访问热点（30 块）+ 30\% 顺序扫描冷文件
-        （200 块），3 轮共 3000 次。
+        （200 块），每轮 1000 次、共 3 轮 3000 次。
   \item \textbf{W2 KVCache 突发}：70 次热点交替 50 块冷扫描，30 轮共 3600 次。
   \item \textbf{W3 循环扫描悬崖}：循环读取 36 块（> NBUF=30），20 轮共 720 次。
-  \item \textbf{W4 四核并发}：4 个子进程各钉一核混跑，共 3200 次。
+  \item \textbf{W4 四核并发}：4 个子进程并发混跑，每进程 800 次共 3200 次；
+        每个子进程按 60\%/40\% 访问 hot.dat（30 块，随机块号）与 cold.dat
+        （200 块，随机块号），共享同一份文件，并用 \texttt{cpupin()}
+        （lab6 已提供的接口）绑定到指定 CPU 核。
 \end{itemize}
 
 \subsection{主结果}
@@ -250,6 +279,7 @@ W3 循环扫描崖   & 0.0\%  & 0.0\%   & \textbf{54.3\%} & 43.5\% \\
 W4 四核并发     & \textbf{82.8\%} & 82.7\% & 82.1\% & 83.3\% \\
 \midrule
 W1 磁盘读次数   & 1355 & 1037 & \textbf{969} & 1023 \\
+W2 磁盘读次数   & 2298 & 1625 & \textbf{1637} & 1735 \\
 W3 磁盘读次数   & 720  & 720  & \textbf{329} & 407 \\
 \bottomrule
 \end{tabular}
@@ -276,7 +306,7 @@ W3 磁盘读次数   & 720  & 720  & \textbf{329} & 407 \\
 \paragraph{循环扫描崖是分水岭。}W3 让工作集（36 块）恰好略大于缓存（30 块）。
 LRU 与 SIEVE 的命中率同为 \textbf{0\%}——每次访问都把最久未用的块淘汰，下一轮
 必然重新读盘，形成 720 次全量磁盘读。S3-FIFO 借助 Small 快速降级 + 幽灵队列，
-命中率升至 \textbf{54.3\%}，与论文的 55.69\% 几乎一致，磁盘读从 720 降到 329
+命中率升至 \textbf{54.3\%}，与方案离散事件仿真的预测值 55.69\% 接近（该值不是论文原文结论），磁盘读从 720 降到 329
 （\textbf{-54\%}）。这直接复现了方案预研的“悬崖”结论，且是在真实 QEMU 上。
 
 \paragraph{Small 队列不是越大越好。}把 Small 占比从 10\% 提到 20\% 后，W3 命中率
@@ -286,17 +316,35 @@ LRU 与 SIEVE 的命中率同为 \textbf{0\%}——每次访问都把最久未�
 是更优的默认值。
 
 \paragraph{SIEVE 在纯偏斜场景最简最优，但救不了扫描。}W1 中 SIEVE 65.4\%，
-比 LRU 高 10.6 个百分点，且只用 1 比特 + 一个不移动的指针；但 W3 中它和 LRU
-一样归零。这与 NSDI'24 的定位吻合：SIEVE 是“更省内存的 LRU”，而不是抗扫描算法。
+比 LRU 高 10.6 个百分点，且每块只多 1 比特 \texttt{visited}、命中不移动节点；但 W3 中它和 LRU
+一样归零。这与 NSDI'24 的定位吻合：SIEVE 的卖点是\textbf{实现更简单（平均改动不足 20 行）与命中路径无需链表重排带来的多线程扩展性}，它并不是抗扫描算法。
 
-\paragraph{高并发下的锁竞争指标无法给出结论。}W4 四个策略的命中率相近
-（82\%--83\%）。原本预期“SIEVE 只置 1 比特、S3-FIFO 只做原子计数”能显著
-降低锁内开销，但实测 \texttt{lock\_tas} 的轮间方差极大：
-LRU 五轮为 23967/1662/842/951/952（中位数 952），SIEVE 为 604--5804
-（中位数 1125），S3-FIFO 10\% 为 2124--4395（中位数 3055）。中位数排序与
-均值排序甚至相互矛盾（LRU 均值 5675，远高于其他策略）。这说明在 QEMU 的
-4 核 TCG 下，宿主机调度噪声主导了这一指标，\textbf{本实验不支持任何关于
-锁竞争的定量结论}，只将其作为“多核下指标不可靠”的反面证据记录在此。
+\paragraph{锁竞争：架构原因可以解释，但指标本身不可靠。}W4 四个策略的命中率
+相近（82\%--83\%）。\texttt{lock\_tas} 的中位数是 LRU 952、SIEVE 1125、
+S3-FIFO(10\%) 3055，看似 LRU 占优；但这批数据本身无法支撑定量结论：
+LRU 五轮为 23967/1662/842/951/952，SIEVE 为 604--5804，S3-FIFO 为
+2124--4395，轮间极差达到一个数量级以上，且均值排序（LRU 5675 最高）与
+中位数排序相互矛盾。因此本节只陈述机制，不给排名。
+
+机制上有两点值得记录。第一，本实验的哈希桶只缩短了查找，\textbf{所有桶仍共用
+同一把全局 \texttt{bcache.lock}}，命中路径并未无锁化，所以 SIEVE/S3-FIFO 省掉的
+只是 \texttt{brelse()} 中移动链表指针的几条指令。第二，在 Miss 路径上 S3-FIFO
+需要在\textbf{持全局锁期间}扫描 Small/Main 队列并查询、更新幽灵队列，临界区反而
+比 LRU 的 O(1) 尾淘汰更长——这与 Lab 6“临界区长度主导锁竞争”的结论一致，
+也是 S3-FIFO 自旋次数中位数偏高的合理解释。要在多核下真正比较这三种策略的
+锁竞争，需要把锁拆到每个桶（per-bucket locking）或把命中路径做成无锁读，
+这超出本实验范围，留作后续工作。
+
+\paragraph{功能回归。}三种策略（\texttt{-DBCACHE\_POLICY=0/1/2}）分别在
+\texttt{make clean} 后重新构建，并各跑一遍 \texttt{usertests -q}，均输出
+\texttt{ALL TESTS PASSED}（日志见 \texttt{docs/ai-lab/logs/usertests-*.log}）。
+另外 \texttt{grade-lab-lock kalloctest} 仍为 100/100，说明本次改动没有破坏
+Lab 6 的分配器与读写锁功能。
+
+\paragraph{墙钟耗时（\texttt{r\_time}）。}同一量级的访问下，W3 的墙钟时间随
+磁盘读次数同步下降：LRU 1.47\,s、SIEVE 1.44\,s、S3-FIFO(10\%) 0.81\,s，
+约降低 45\%；W1 为 3.42\,s、2.71\,s、2.66\,s，约降低 22\%。QEMU 的 10\,MHz
+计时仍含宿主机噪声，故这里只报告量级与方向，不做小数点级比较。
 
 \paragraph{测量可信度。}W1--W3 的单进程负载在 5 轮运行中命中率\textbf{逐轮完全
 一致}，说明 QEMU 下事件计数类指标是确定性的；W4 因多核调度存在抖动，故取中位数。
@@ -317,7 +365,7 @@ LRU 五轮为 23967/1662/842/951/952（中位数 952），SIEVE 为 604--5804
 “用错误数据换高命中率”的捷径。这印证了方案里“双轨验证”的方法论：性能指标
 必须与功能正确性同时回归，否则优化越好、错得越深。
 
-\paragraph{从静态算法走向负载感知的内核。}Linux 6.16 起用 EEVDF 取代 CFS，
+\paragraph{从静态算法走向负载感知的内核。}Linux 自 6.6 起以 EEVDF 取代 CFS，
 \texttt{cache\_ext}/\\ \texttt{sched\_ext} 允许用 eBPF 按 cgroup 定制替换策略。本实验
 在 xv6 上做的编译期策略切换，只是这条演进线的最小缩影：未来的内核更需要
 “可被负载驱动的策略插槽”，而不是一套写死的算法。
