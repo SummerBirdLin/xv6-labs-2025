@@ -155,7 +155,7 @@ list_push_tail(struct buf *b)
 }
 
 // Prepend b at the head (most-recent end for LRU).
-static void
+static void __attribute__((unused))
 list_push_head(struct buf *b)
 {
   b->next = bcache.head.next;
@@ -286,6 +286,10 @@ sieve_alloc(uint dev, uint blockno)
     return 0;
 
   bhash_remove(victim);         // drop the old (dev, blockno) bucket entry
+  // SIEVE is a FIFO: a newly admitted block goes to the tail (youngest
+  // end), independent of where the hand stopped.
+  list_remove(victim);
+  list_push_tail(victim);
   victim->dev = dev;
   victim->blockno = blockno;
   victim->valid = 0;
@@ -298,6 +302,25 @@ sieve_alloc(uint dev, uint blockno)
 #endif
 
 #if BCACHE_POLICY == 2
+// Append b to the end of the Small segment.  The list layout is
+// [Small ... Small][Main ... Main]; the Small segment starts right
+// after head, so its tail is the node after which the first Main
+// buffer sits (or the list tail when Main is empty).
+static void
+s3fifo_small_append(struct buf *b)
+{
+  // The first bcache.small_count nodes after head are the Small segment.
+  struct buf *p = &bcache.head;
+  for(int i = 0; i < bcache.small_count; i++)
+    p = p->next;
+  b->qtype = Q_SMALL;
+  b->next = p->next;
+  b->prev = p;
+  p->next->prev = b;
+  p->next = b;
+  bcache.small_count++;
+}
+
 static int
 s3fifo_small_cap(void)
 {
@@ -324,16 +347,7 @@ s3fifo_small_pop(void)
       // Pinned: rotate to the back of Small so the scan makes progress.
       list_remove(b);
       bcache.small_count--;
-      // reinsert at end of Small = tail of list is Main, so insert
-      // before the first Main buffer (or at tail when Main is empty).
-      struct buf *p = &bcache.head;
-      while(p->prev->qtype == Q_MAIN)
-        p = p->prev;
-      b->next = p->next;
-      b->prev = p;
-      p->next->prev = b;
-      p->next = b;
-      bcache.small_count++;
+      s3fifo_small_append(b);
       continue;
     }
     list_remove(b);
@@ -419,6 +433,7 @@ s3fifo_alloc(uint dev, uint blockno)
     return 0;
 
   bhash_remove(b);              // drop the old (dev, blockno) bucket entry
+  list_remove(b);               // detach from wherever it currently sits
   b->dev = dev;
   b->blockno = blockno;
   b->valid = 0;
@@ -429,15 +444,7 @@ s3fifo_alloc(uint dev, uint blockno)
     b->qtype = Q_MAIN;
     list_push_tail(b);
   } else {
-    b->qtype = Q_SMALL;
-    bcache.small_count++;
-    struct buf *p = &bcache.head;
-    while(p->prev->qtype == Q_MAIN)
-      p = p->prev;
-    b->next = p->next;
-    b->prev = p;
-    p->next->prev = b;
-    p->next = b;
+    s3fifo_small_append(b);
   }
   return b;
 }
