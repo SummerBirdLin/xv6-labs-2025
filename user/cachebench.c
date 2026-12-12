@@ -220,6 +220,13 @@ w4(void)
     }
     if(pid == 0){
       cpupin(c);
+      // fork() copies rng_state, so every child would otherwise replay the
+      // same block sequence.  With all four cores touching one block within
+      // the same disk-I/O window, only the first misses and the other three
+      // get free "hits" -- the run degenerates into 4x the same work.
+      rng_state ^= (uint)(c + 1) * 2654435761u;
+      for(int w = 0; w < (c + 1) * 16; w++)
+        (void)lcg();
       char b1[BSIZE];
       int e = 0;
       for(int i = 0; i < 800; i++){

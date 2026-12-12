@@ -7,7 +7,7 @@
     "disk_reads": 969,
     "disk_writes": 0,
     "lock_tas": 0,
-    "us": 2634066
+    "us": 2531117
   },
   {
     "workload": 2,
@@ -17,7 +17,7 @@
     "disk_reads": 1643,
     "disk_writes": 0,
     "lock_tas": 0,
-    "us": 4388265
+    "us": 3748728
   },
   {
     "workload": 3,
@@ -27,16 +27,16 @@
     "disk_reads": 329,
     "disk_writes": 0,
     "lock_tas": 0,
-    "us": 794969
+    "us": 812703
   },
   {
     "workload": 4,
     "ops": 3200,
-    "hits": 2602,
-    "misses": 598,
-    "disk_reads": 598,
+    "hits": 1388,
+    "misses": 1812,
+    "disk_reads": 1812,
     "disk_writes": 0,
-    "lock_tas": 9925,
-    "us": 1380118
+    "lock_tas": 6335,
+    "us": 2535036
   }
 ]

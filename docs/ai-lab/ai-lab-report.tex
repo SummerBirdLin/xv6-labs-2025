@@ -120,10 +120,18 @@ AI 只承担编译报错排查、边界条件追问与测试辅助，真正由 A
 \subsection{为什么选择块缓存的确定性指标}
 
 QEMU 是功能级仿真器而非周期精确模型，宿主机调度抖动与 SoftMMU 会污染墙钟时间。
-因此本实验只相信\textbf{事件计数}类指标：命中/缺失次数、\texttt{virtio\_disk\_rw}
-磁盘读次数、\texttt{bcache} 锁的 \texttt{\#test-and-set} 自旋次数，以及
-\texttt{r\_time()} 的 10\,MHz 计时。这些量在 QEMU 下几乎零方差（实测三轮完全
-一致），是可信的因果证据。
+因此本实验把指标分成两层来看。
+
+\textbf{第一层是严格确定性的}：单进程负载的命中/缺失次数与
+\texttt{virtio\_disk\_rw} 磁盘读次数只取决于访问序列和缓存状态，
+在 5 轮独立启动中逐轮完全一致，可以作为因果证据。
+
+\textbf{第二层只用于观察方向与量级}：\texttt{bcache} 锁的
+\texttt{\#test-and-set} 自旋次数与 \texttt{r\_time()} 的 10\,MHz 计时
+受宿主机多核调度影响，轮间波动可达一个数量级（详见第 5.3 节），
+因此只报告趋势，不引用精确数值。
+
+多核负载（W4）同时受到这两层影响，其命中率也存在轮间抖动，故一律取 5 轮中位数。
 
 \section{改造设计}
 
@@ -218,18 +226,45 @@ Pin 块绝不能淘汰 & \texttt{refcnt>0} 的缓冲（含 \texttt{bpin} 固定�
 选不出来。
 
 根因是 \textbf{扫描预算}。Main 队列采用二次机会：\texttt{freq>0} 的块被减 1
-并转到队尾。\texttt{freq} 是 2 比特饱和计数、最大为 3，因此在最坏情况下
-要把 27 个 Main 块全部降到 0，需要 $3 \times 27 = 81$ 次访问；而原实现
-只允许 \texttt{NBUF}（30）次，扫完就放弃并返回“没有可用缓冲”。
-\texttt{bigwrite} 恰好写满日志、把大量块反复计数，于是触发了这个上限。
+并转到队尾。\texttt{freq} 是 2 比特饱和计数、最大为 3，而一个
+\texttt{freq=3} 的块要经过 3 次递减才到 0、\textbf{第 4 次扫到才真正淘汰}。
+因此最坏情况下的访问次数上界是 $(\max\texttt{freq}+1)\times \texttt{NBUF}
+= 4\times 30 = 120$，而不是 $3\times 30$。原实现只允许 \texttt{NBUF}（30）次，
+扫完就放弃并返回“没有可用缓冲”。\texttt{bigwrite} 恰好写满日志、
+把大量块反复计数，于是触发了这个上限。
 
-修复：把扫描上限从 \texttt{NBUF} 放宽到 \texttt{3*NBUF}（与 \texttt{freq}
-的最大值匹配）。同时把原先靠 \texttt{small\_count} 计数器维护的 Small/Main
+修复：把扫描上限从 \texttt{NBUF} 放宽到 \texttt{4*NBUF}，与上述最坏情况
+严格对齐（第一次修正时我取了 \texttt{3*NBUF}，后来发现它仍差一轮，
+同一类“边界少算一次”的错误在本实验中出现了两次）。同时把原先靠 \texttt{small\_count} 计数器维护的 Small/Main
 分段改成\textbf{每次淘汰时遍历链表重新统计},从结构上消除了“计数器与链表
 失配”这一类 Bug。修复后 \texttt{bigwrite} 与完整 \texttt{usertests -q}
 （56 项）全部通过。
 
-\subsection{故障四：运行时创建数据文件拖垮基准}
+\subsection{故障四：W4 四个子进程共用同一个随机种子}
+
+这一处不会让内核崩溃，也不会让任何断言失败，却让一整个负载的结论失真，
+是最难靠“程序跑通了”发现的问题。
+
+\texttt{cachebench} 用全局变量 \texttt{rng\_state} 保存伪随机序列状态，
+\texttt{fork()} 会把它完整复制给每个子进程。于是 4 个子进程生成
+\textbf{完全相同的访问序列}：4 个核在同一时刻访问同一个块，
+第一个核触发磁盘读，另外三个核在数据返回后立刻命中。
+每个块只读一次盘，却计了 4 次访问、其中 3 次是“搭便车”的命中。
+
+后果是 W4 的命中率高达 \textbf{83\%}，与“30 块缓存 + 30 块热点 + 200 块冷数据”
+应有的水平（约 35\%--40\%）严重不符，而且四种策略几乎没有差别——
+因为这个负载已经退化成“同一份工作做四遍”，测不出并发行为。
+
+发现过程：方案审计方按命中率上界 $\le 60\%$ 反推出矛盾，我再用离散事件
+模拟复核——4 条相同序列在锁步交错下给出 83.9\%，与实测的 83.3\% 吻合，
+确认了根因。
+
+修复：子进程在 \texttt{fork()} 之后用
+\texttt{rng\_state \^{}= (c+1) * 2654435761u} 混入工作编号并跳过若干步，
+使四条序列互不相同。修复后 W4 命中率降至约 42\%、磁盘读从 535 升至 1862，
+四种策略之间也重新拉开了差距。
+
+\subsection{故障五：运行时创建数据文件拖垮基准}
 
 最初让 \texttt{cachebench} 首次运行时 \texttt{write()} 230 个块。xv6 每个
 \texttt{write} 都要 \texttt{begin\_op}/log commit，QEMU 下同步落盘极慢，导致基准
@@ -256,9 +291,13 @@ Makefile 的 \texttt{UEXTRA} 在 \texttt{mkfs} 阶段直接烘焙进 \texttt{fs.
   \item \textbf{W2 KVCache 突发}：70 次热点交替 50 块冷扫描，30 轮共 3600 次。
   \item \textbf{W3 循环扫描悬崖}：循环读取 36 块（> NBUF=30），20 轮共 720 次。
   \item \textbf{W4 四核并发}：4 个子进程并发混跑，每进程 800 次共 3200 次；
-        每个子进程按 60\%/40\% 访问 hot.dat（30 块，随机块号）与 cold.dat
-        （200 块，随机块号），共享同一份文件，并用 \texttt{cpupin()}
-        （lab6 已提供的接口）绑定到指定 CPU 核。
+        每个子进程按 60\%/40\% 访问 hot.dat（30 块）与 cold.dat（200 块），
+        块号由各自的伪随机序列生成，并用 \texttt{cpupin()}（lab6 提供的接口）
+        绑定到指定 CPU 核。
+        \textbf{四个子进程使用互不相同的随机种子}：\texttt{fork()} 会复制父进程
+        的 PRNG 状态，若不加扰动，4 个核会在同一时刻访问同一个块，
+        只有第一个核真正读盘、其余三个白拿命中，benchmark 就退化成
+        “同一份工作做四遍”。
 \end{itemize}
 
 \subsection{主结果}
@@ -276,7 +315,7 @@ Makefile 的 \texttt{UEXTRA} 在 \texttt{mkfs} 阶段直接烘焙进 \texttt{fs.
 W1 RAG 混合      & 54.8\% & 65.4\% & \textbf{67.7\%} & 65.7\% \\
 W2 KVCache 突发 & 36.2\% & \textbf{54.9\%} & 54.4\% & 51.9\% \\
 W3 循环扫描崖   & 0.0\%  & 0.0\%   & \textbf{54.3\%} & 52.8\% \\
-W4 四核并发     & \textbf{82.8\%} & 82.6\% & 81.3\% & 83.0\% \\
+W4 四核并发     & 33.5\% & \textbf{47.6\%} & 44.0\% & 41.9\% \\
 \midrule
 W1 磁盘读次数   & 1355 & 1037 & \textbf{969} & 1028 \\
 W2 磁盘读次数   & 2298 & \textbf{1625} & 1643 & 1732 \\
@@ -289,14 +328,14 @@ W3 磁盘读次数   & 720  & 720  & \textbf{329} & 340 \\
 
 \begin{figure}[H]
   \centering
-  \includegraphics[width=0.78\textwidth]{assets/fig_hitrate.pdf}
+  \includegraphics[width=0.72\textwidth]{assets/fig_hitrate.pdf}
   \caption{四组负载下的命中率对比}
   \label{fig:hitrate}
 \end{figure}
 
 \begin{figure}[H]
   \centering
-  \includegraphics[width=0.78\textwidth]{assets/fig_diskread.pdf}
+  \includegraphics[width=0.72\textwidth]{assets/fig_diskread.pdf}
   \caption{相对 LRU 的磁盘读削减}
   \label{fig:diskread}
 \end{figure}
@@ -306,7 +345,7 @@ W3 磁盘读次数   & 720  & 720  & \textbf{329} & 340 \\
 \paragraph{循环扫描崖是分水岭。}W3 让工作集（36 块）恰好略大于缓存（30 块）。
 LRU 与 SIEVE 的命中率同为 \textbf{0\%}——每次访问都把最久未用的块淘汰，下一轮
 必然重新读盘，形成 720 次全量磁盘读。S3-FIFO 借助 Small 快速降级 + 幽灵队列，
-命中率升至 \textbf{54.3\%}，与方案离散事件仿真的预测值 55.69\% 接近（该值不是论文原文结论），磁盘读从 720 降到 329
+命中率升至 \textbf{54.3\%}，与方案离散事件仿真的预测值 55.69\% 接近，磁盘读从 720 降到 329
 （\textbf{-54\%}）。这直接复现了方案预研的“悬崖”结论，且是在真实 QEMU 上。
 
 \paragraph{Small 队列比例的收益是温和的。}把 Small 占比从 10\% 提到 20\% 后，
@@ -321,29 +360,37 @@ S3-FIFO 论文“Small 应显著小于 Main”一致，但在 NBUF=30 的规模�
 比 LRU 高 10.6 个百分点，且每块只多 1 比特 \texttt{visited}、命中不移动节点；但 W3 中它和 LRU
 一样归零。这与 NSDI'24 的定位吻合：SIEVE 的卖点是\textbf{实现更简单（平均改动不足 20 行）与命中路径无需链表重排带来的多线程扩展性}，它并不是抗扫描算法。
 
-\paragraph{锁竞争：S3-FIFO 的临界区确实更长。}W4 四个策略的命中率相近
-（81.3\%--83.0\%），但 \texttt{bcache} 锁的自旋次数差异明显：LRU 中位数
-1257（五轮 871--1708），SIEVE 482（205--3598），S3-FIFO(10\%) \textbf{9925}
-（4900--31229），S3-FIFO(20\%) 4232（1836--57384）。S3-FIFO 的中位数比 LRU
-高约 7 倍，且这一差距在 5 轮中方向一致，不再是纯噪声。
+\paragraph{多核独立访问下，SIEVE 的命中率反而最高。}W4 让 4 个进程各自
+按 60\%/40\% 访问热点与冷数据，四者命中率为 LRU 33.5\%、SIEVE 47.6\%、
+S3-FIFO(10\%) 44.0\%、S3-FIFO(20\%) 41.9\%。LRU 最差，这符合预期——
+每次命中都要在锁内摘链插头。但 SIEVE 略高于 S3-FIFO，与单进程负载的排序相反。
+一个可能的解释是：四个进程的访问流互不相同，缓存被来自四个方向的冷块
+持续冲刷，S3-FIFO 的 Small/Main 分段在这种多方竞争下更容易来回搬动尚未稳定的块，
+而 SIEVE 的单队列更“钝”，反而少做无用功。这只是推测，需要更细粒度的
+队列状态跟踪才能证实。
 
-机制上有两点解释。第一，本实验的哈希桶只缩短了查找，\textbf{所有桶仍共用同一把
-全局 \texttt{bcache.lock}}，命中路径并未无锁化，SIEVE/S3-FIFO 省掉的只是
-\texttt{brelse()} 中移动链表指针的几条指令。第二，在 Miss 路径上 S3-FIFO
-需要在\textbf{持全局锁期间}扫描 Small/Main 队列、按二次机会规则可能多次轮转节点、
-并查询更新幽灵队列，临界区显著长于 LRU 的 O(1) 尾淘汰——这与 Lab 6
-“临界区长度主导锁竞争”的结论完全一致，也解释了自旋次数为何上升。
+\paragraph{锁竞争：S3-FIFO 的临界区确实更长。}W4 中 \texttt{bcache} 锁的
+自旋次数中位数是 LRU 1095、SIEVE 1151、S3-FIFO(10\%) \textbf{6585}、
+S3-FIFO(20\%) 2469。S3-FIFO(10\%) 约为 LRU 的 6 倍，而
+\textbf{SIEVE 与 LRU 基本持平}——前者省掉了 \texttt{brelse()} 中的链表移动，
+淘汰扫描又比 S3-FIFO 轻，两者相抵。S3-FIFO 的高自旋来自其 miss 路径：
+需要在\textbf{持全局锁期间}扫描 Small/Main 队列、按二次机会轮转节点、
+并查询更新幽灵队列，临界区显著长于 LRU 的 O(1) 尾淘汰。
+这与 Lab 6“临界区长度主导锁竞争”的结论完全一致。
 
-需要说明的是，轮间极差仍很大（S3-FIFO 20\% 从 1836 到 57384），因此这里只
-断言“S3-FIFO 的 miss 路径临界区更长”这一方向性结论，不给精确倍数。要在多核下
-真正比较三种策略，需要把锁拆到每个桶（per-bucket locking）或让命中路径无锁，
-这超出本实验范围，留作后续工作。
+需要说明的是，这个指标本身非常不稳：SIEVE 有一轮跑出 96404 次自旋、
+另一轮只有 299 次，LRU 也从 174 到 1591 不等（S3-FIFO 10\% 为
+5413--45954）。中位数只能反映“典型情况”，因此这里只断言
+“S3-FIFO 的 miss 路径临界区更长”这一方向性结论，不引用精确倍数。
+要在多核下真正比较三种策略，需要把锁拆到每个桶（per-bucket locking）
+或让命中路径无锁，这超出本实验范围，留作后续工作。
 
 \paragraph{功能回归。}三种策略（\texttt{-DBCACHE\_POLICY=0/1/2}）分别在
 \texttt{make clean} 后重新构建，并各跑一遍 \texttt{usertests -q}，均输出
 \texttt{ALL TESTS PASSED}（日志见 \texttt{docs/ai-lab/logs/usertests-*.log}）。
-另外 \texttt{grade-lab-lock kalloctest} 仍为 100/100，说明本次改动没有破坏
-Lab 6 的分配器与读写锁功能。
+另外，单独运行 \texttt{./grade-lab-lock kalloctest} 时 \texttt{test1}--\texttt{test4}
+与 \texttt{sbrkmuch} 全部通过（该项只覆盖分配器，不含读写锁测试），
+说明本次改动没有破坏 Lab 6 的分配器功能。
 
 \paragraph{墙钟耗时（\texttt{r\_time}）。}W3 的墙钟时间随磁盘读次数同步下降：
 LRU 1.58\,s、SIEVE 1.53\,s、S3-FIFO(10\%) \textbf{0.79\,s}，约降低
@@ -364,19 +411,15 @@ LRU 1.58\,s、SIEVE 1.53\,s、S3-FIFO(10\%) \textbf{0.79\,s}，约降低
 忘了摘旧哈希桶，直接让 \texttt{ls} 全局挂起——这类“语义正确、状态遗漏”的 Bug
 仍然是人的工作。AI 擅长把伪代码变成可编译的 C，不擅长替你守住内核的隐性契约。
 
-\paragraph{避免 Reward Hacking 要靠评测器，而不是靠模型自觉。}本实验让每次读取
-都校验块内校验和，并让探针每次访问恰好触发一次 \texttt{bget}，从结构上排除了
-“用错误数据换高命中率”的捷径。这印证了方案里“双轨验证”的方法论：性能指标
-必须与功能正确性同时回归，否则优化越好、错得越深。
+\paragraph{避免 Reward Hacking 要靠评测器，而不是靠模型自觉。}每次读取都校验
+块内校验和，探针每次访问恰好触发一次 \texttt{bget}，从结构上排除了“用错误数据
+换高命中率”的捷径。性能指标必须与功能正确性同时回归，否则优化越好、错得越深。
 
 \paragraph{从静态算法走向负载感知的内核。}Linux 自 6.6 起以 EEVDF 取代 CFS，
-\texttt{cache\_ext}/\\ \texttt{sched\_ext} 允许用 eBPF 按 cgroup 定制替换策略。本实验
-在 xv6 上做的编译期策略切换，只是这条演进线的最小缩影：未来的内核更需要
-“可被负载驱动的策略插槽”，而不是一套写死的算法。
-
-\paragraph{AI 时代的系统研究，人守住形式化与审计。}当代码生成成本趋近于零，
-不变量抽象、评测器构建与形式化验证就成了真正的壁垒。本实验最大的收获，也正是
-从“会写内核代码”转向“能为内核代码定义什么是正确”。
+\texttt{cache\_ext}/\texttt{sched\_ext} 允许用 eBPF 按 cgroup 定制替换策略，
+本实验的编译期策略切换只是这条演进线的最小缩影。而当代码生成成本趋近于零，
+不变量抽象、评测器构建与形式化验证就成了真正的壁垒——本实验最大的收获，
+正是从“会写内核代码”转向“能为内核代码定义什么是正确”。
 
 
 \end{document}

@@ -374,9 +374,9 @@ s3fifo_evict_small(void)
   int scanned = 0;
 
   // Each lap either evicts, promotes, or rotates a pinned buffer.
-  // Allow several laps: promotions shrink Small, rotations only cycle
-  // the pinned subset, so this terminates quickly in practice.
-  while(scanned++ < 3 * NBUF){
+  // Promotions shrink Small and pinned rotations only cycle the pinned
+  // subset, so 4 laps over NBUF is a safe upper bound here as well.
+  while(scanned++ < 4 * NBUF){
     // Oldest Small buffer = first Q_SMALL on the list.
     struct buf *b = bcache.head.next;
     while(b != &bcache.head && b->qtype != Q_SMALL)
@@ -415,9 +415,10 @@ s3fifo_evict_main(void)
 {
   int scanned = 0;
 
-  // freq is capped at 3, so at most 3 laps over the Main segment are
-  // needed before every candidate has been decremented to zero.
-  while(scanned++ < 3 * NBUF){
+  // freq is capped at 3.  A block needs (freq + 1) visits to be evicted:
+  // three to decrement 3->2->1->0, and one more to take it at zero.  So
+  // the worst case is (MAX_FREQ + 1) * NBUF = 4 * NBUF visits, not 3.
+  while(scanned++ < 4 * NBUF){
     // Oldest Main buffer.
     struct buf *b = bcache.head.next;
     while(b != &bcache.head && b->qtype != Q_MAIN)
