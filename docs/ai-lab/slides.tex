@@ -276,7 +276,7 @@
           \textbf{0\%}，S3-FIFO 保持 \textbf{54.3\%}，磁盘读 720→329（\textbf{-54\%}）。
     \item \textbf{Small 比例不敏感}：10\% vs 20\% 只差 1--2 个百分点，10\% 是稳妥默认值。
     \item \textbf{多核下 SIEVE 命中率最高}（47.6\% vs LRU 33.5\%）；
-          S3-FIFO 的代价是锁竞争，自旋约为 LRU 的 6 倍——
+          S3-FIFO 的代价是锁竞争，自旋中位数高出数倍——
           淘汰要在锁内扫描队列，正是 Lab 6 说的“临界区长度决定锁竞争”。
   \end{enumerate}
 \end{frame}
