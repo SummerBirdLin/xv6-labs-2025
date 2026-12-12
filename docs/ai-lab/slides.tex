@@ -5,13 +5,21 @@
 \setbeamertemplate{navigation symbols}{}
 \setbeamertemplate{footline}[frame number]
 \setbeamertemplate{itemize items}[circle]
+\setbeamerfont{itemize/enumerate body}{size=\small}
+\setbeamerfont{itemize/enumerate subbody}{size=\footnotesize}
 
 \usepackage{booktabs}
 \usepackage{graphicx}
+\usepackage{xcolor}
 
 \definecolor{accent}{HTML}{2F6DB5}
+\definecolor{warnred}{HTML}{C0392B}
 \setbeamercolor{frametitle}{fg=accent}
 \setbeamercolor{structure}{fg=accent}
+\setbeamercolor{alerted text}{fg=warnred}
+
+\newcommand{\hl}[1]{{\color{warnred}\textbf{#1}}}
+\newcommand{\key}[1]{{\color{accent}\textbf{#1}}}
 
 \title{面向 AI 混合负载的 xv6 块缓存重构}
 \subtitle{从全局 LRU 到 S3-FIFO / SIEVE}
@@ -20,114 +28,315 @@
 
 \begin{document}
 
-% Slide 1 (0:00–0:08)
+% ---------- Slide 1
 \begin{frame}
   \titlepage
 \end{frame}
 
-% Slide 2 (0:08–0:55) Part 1: 挑战与收获
-\begin{frame}{Part 1 · 本学期实验：挑战与核心收获}
+% ---------- Slide 2
+\begin{frame}{Part 1 · 本学期踩过的坑：难点不在写代码}
+  \textbf{两个例子，说明操作系统真正难在哪}
+
+  \vspace{0.6em}
   \begin{columns}[T]
     \begin{column}{0.48\textwidth}
-      \textbf{六次实验满分}
-      \begin{itemize}\small
-        \item Lab1 Utilities 131/131
-        \item Lab2 Syscall 45/45
-        \item Lab3 Pgtbl 41/41
-        \item Lab4 Traps 95/95
-        \item Lab5 COW 130/130
-        \item Lab6 Locks 100/100
+      \begin{block}{Lab 5 · 写时复制（COW）}
+        \footnotesize
+        两个进程共享同一块内存，谁先写、谁才复制。
+        我漏掉了一个情况：\textbf{栈保护页}（故意放在栈下面的一页“陷阱”）
+        也被我标成了 COW。
+        \vspace{0.3em}
+
+        \hl{后果}：程序栈溢出本该被杀死，结果却“合法地”写进去了，
+        越界 bug 被藏了起来。
+      \end{block}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \begin{block}{Lab 6 · 多核内存分配器}
+        \footnotesize
+        4 个 CPU 抢同一把锁分配内存。我把它拆成每核一把锁，
+        本核没内存时去别的核“偷”。
+        \vspace{0.3em}
+
+        我一开始想“一次多偷点省事”，改成一次偷 64 页，
+        结果拿着锁遍历链表太久——\hl{竞争反而更严重}
+        （自旋次数 21.8 万）。
+        改回一次只偷 1 页，立刻降下来。
+      \end{block}
+    \end{column}
+  \end{columns}
+
+  \vspace{0.6em}
+  \centering
+  \small
+  这些坑的共同点：\key{代码语法没错，但对“硬件和并发”的理解错了一点点，后果就很大。}
+\end{frame}
+
+% ---------- Slide 3
+\begin{frame}{Part 1 · 收获：从“会调 API”到“会想并发”}
+  \begin{columns}[T]
+    \begin{column}{0.46\textwidth}
+      \textbf{以前我的关注点}
+      \begin{itemize}
+        \item 这个函数怎么用
+        \item 程序跑通就行
+        \item 出错就加 printf
       \end{itemize}
     \end{column}
     \begin{column}{0.50\textwidth}
-      \textbf{两张“踩坑”记忆}
-      \begin{itemize}\small
-        \item Lab5：栈保护页若误标 COW，越界写不再被杀
-        \item Lab6：批量偷 64 页反而
-              \textbf{tot=218086} 超标；\\
-              O(1) 单页偷取才压住竞争
+      \textbf{现在我的关注点}
+      \begin{itemize}
+        \item 临界区有多长、锁持有多久
+        \item 状态能不能合成一个原子字，一次 CAS 搞定
+        \item 硬件（MMU、TLB、缓存）在背后做了什么
       \end{itemize}
-      \vspace{0.4em}
-      \footnotesize
-      挑战不在代码行数，而在\\
-      硬件与并发的\textbf{隐形边界}。
     \end{column}
   \end{columns}
+
+  \vspace{1.0em}
+  \begin{block}{一句话总结}
+    \centering
+    \small
+    系统编程的难点，是\key{让“正确”和“快”同时成立}——\\[0.2em]
+    而这需要先理解硬件和并发的边界。
+  \end{block}
 \end{frame}
 
-% Slide 3 (0:55–1:30) Part 1: AI 代码占比
-\begin{frame}{Part 1 · 全学期 AI 代码生成占比}
+% ---------- Slide 4
+\begin{frame}{Part 1 · 全学期 AI 辅助生成占比}
   \centering
-  \vspace{0.5em}
+  \vspace{0.3em}
+  \small
   \begin{tabular}{@{}lrl@{}}
     \toprule
-    实验阶段 & 有效代码行 & AI 直接生成 \\
+    实验阶段 & 有效代码行 & AI \textbf{辅助}生成占比 \\
     \midrule
-    Lab 1--2 用户态/系统调用 & 269 & 约 10\% \\
-    Lab 3--5 页表/陷入/COW   & 400 & 约 10\% \\
-    Lab 6 多核锁与原子操作    & 71  & 约 10\% \\
-    本次 AI-Lab 内核重构      & 1050 & 约 75\% \\
+    Lab 1--2 用户态 / 系统调用 & 269  & 约 10\% \\
+    Lab 3--5 页表 / 陷入 / COW   & 400  & 约 10\% \\
+    Lab 6 多核锁与原子操作      & 71   & 约 10\% \\
+    \midrule
+    本次 AI-Lab 内核重构        & 1050 & 约 75\% \\
     \bottomrule
   \end{tabular}
 
-  \vspace{1.2em}
-  \begin{minipage}{0.82\textwidth}
+  \vspace{1.0em}
+  \begin{minipage}{0.88\textwidth}
     \small
-    前六次均为\textbf{自己先写、AI 只做 debug}，直接生成约 \textbf{10\%}；\\
-    本次 AI-Lab 按要求转为 \textbf{AI 主导生成}，约占 \textbf{75\%}。
+    \begin{itemize}
+      \item 前六次实验：\textbf{每一行都是我先自己写}，AI 只帮我查编译错误、
+            追问边界条件、帮我跑测试——所以辅助比例约 \textbf{10\%}。
+      \item 本次 AI-Lab：按要求反过来，\textbf{让 AI 主导生成代码}，
+            我负责定义不变量和验证——辅助比例约 \textbf{75\%}。
+    \end{itemize}
   \end{minipage}
 \end{frame}
 
-% Slide 4 (1:30–2:20) Part 2: 改造与收益
-\begin{frame}{Part 2 · AI 驱动的块缓存重构与性能收益}
+% ---------- Slide 5
+\begin{frame}{Part 2 · 问题：AI 负载怎样击穿 xv6 的块缓存}
   \begin{columns}[T]
-    \begin{column}{0.46\textwidth}
-      \textbf{改造}
-      \begin{itemize}\small
-        \item 全局 LRU（NBUF=30）→
-              S3-FIFO / SIEVE 可切换
-        \item 哈希桶命中路径，免链表重排
-        \item 三条内核不变量守住正确性
-      \end{itemize}
-    \end{column}
     \begin{column}{0.52\textwidth}
-      {\small 实测（QEMU 4 核，3--5 轮中位数）}
-      \vspace{0.3em}
-
-      \begin{tabular}{@{}lccc@{}}
-        \toprule
-        负载 & LRU & SIEVE & S3-FIFO \\
-        \midrule
-        W1 RAG 混合   & 54.8\% & 65.4\% & \textbf{67.7\%} \\
-        W2 KVCache    & 36.2\% & 54.9\% & 54.4\% \\
-        W3 循环扫描崖 & 0\%    & 0\%    & \textbf{54.3\%} \\
-        W4 四核并发   & 82.8\% & 82.6\% & 81.3\% \\
-        \bottomrule
-      \end{tabular}
+      \textbf{RAG 检索 + KVCache 卸载的访问特征}
+      \begin{itemize}
+        \item \key{热点极集中}：少数文档/前缀被反复读
+        \item \key{冷扫描很多}：一次性把大量冷数据扫一遍
+      \end{itemize}
 
       \vspace{0.5em}
+      ootnotesize
+      	extbf{xv6 块缓存现状}：30 个 1KB 缓冲，一条全局链表 + 一把全局锁，
+      教科书式 	extbf{LRU}（最久没用过的先淘汰）。
+    \end{column}
+    \begin{column}{0.46\textwidth}
       \footnotesize
-      W3：超过缓存容量的循环扫描，\\
-      方案仿真预测 55.69\%，实测 \textbf{54.3\%}。\\
-      W1 磁盘读 \textbf{-28.5\%}。
+      \hl{问题}：一次扫过 200 个冷块，\\
+      就把驻留的热点全部挤出去了。
+    \end{column}
+  \end{columns}
+
+  \vspace{0.3em}
+  \centering
+  \includegraphics[width=0.74\textwidth]{assets/diag_lru.pdf}
+\end{frame}
+
+% ---------- Slide 6
+\begin{frame}{Part 2 · 方案：S3-FIFO / SIEVE 抗扫描替换}
+  \centering
+  \includegraphics[width=0.88\textwidth]{assets/diag_s3fifo.pdf}
+
+  \vspace{0.5em}
+  \begin{columns}[T]
+    \begin{column}{0.48\textwidth}
+      \textbf{S3-FIFO}（SOSP'23）
+      \begin{itemize}
+        \footnotesize
+        \item 新块先进 \key{Small 试用区}（10\%）
+        \item 被再访问才晋升 \key{Main 常住区}
+        \item 淘汰时记入 \key{Ghost 幽灵队列}（只存块号）
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.48\textwidth}
+      \textbf{SIEVE}（NSDI'24）
+      \begin{itemize}
+        \footnotesize
+        \item 单条 FIFO，每块多 1 比特“访问过”标记
+        \item 命中\key{不移动链表}，只把标记置 1
+        \item 淘汰时给“访问过”的块一次机会
+      \end{itemize}
+    \end{column}
+  \end{columns}
+
+
+\end{frame}
+
+% ---------- Slide 7 ----------
+\begin{frame}{Part 2 · 实现：一份源码，三种策略可切换}
+  \begin{columns}[T]
+    \begin{column}{0.47\textwidth}
+      \textbf{怎么保证公平}
+      \begin{itemize}
+        \footnotesize
+        \item 编译期开关 \texttt{-DBCACHE\_POLICY=0/1/2}\\
+              → LRU / SIEVE / S3-FIFO 同一份源码
+        \item \texttt{struct buf} 只加 3 个轻量字段：\\
+              \texttt{freq}（2 比特访问计数）\\
+              \texttt{visited}（1 比特标记）\\
+              \texttt{qtype}（队列归属）
+        \item 13 个哈希桶缩短查找（仍共用同一把锁）
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \begin{block}{\footnotesize 三条必须守住的内核不变量}
+        \scriptsize
+        \begin{enumerate}
+          \item \textbf{被引用的块绝不能淘汰}\\
+                日志正在用的块（\texttt{bpin}）不能动
+          \item \textbf{物理槽位守恒}\\
+                任意时刻缓冲总数恒为 30，\\
+                只有全部被占用才允许 \texttt{panic}
+          \item \textbf{持锁期间不做阻塞操作}\\
+                不取睡眠锁、不做磁盘 I/O
+        \end{enumerate}
+      \end{block}
+      \vspace{0.3em}
+      \centering\scriptsize
+      这三条是我\key{事先写死}的，\\
+      AI 每一版代码都对照检查。
     \end{column}
   \end{columns}
 \end{frame}
 
-% Slide 5 (2:20–3:00) Part 2: 感悟
-\begin{frame}{Part 2 · 感悟：AI 给系统开发带来了什么}
-  \begin{enumerate}\small
-    \item \textbf{瓶颈转移}：从“写代码”转向“定义不变量、设计评测器”。\\
-          AI 第一版曾把缓冲区复用时的旧哈希桶忘记摘除，
-          直接导致 \texttt{ls} 全局挂起——根因定位仍是人的工作。
-    \item \textbf{范式演进}：Linux 已有 \texttt{cache\_ext}/\texttt{sched\_ext}
-          允许 eBPF 自定义替换策略；AI 正在把静态内核推向
-          负载感知的自适应架构。
-    \item \textbf{守住底线}：审计与形式化验证成为核心壁垒。
-  \end{enumerate}
+% ---------- Slide 8 ----------
 
-  \vspace{0.8em}
-  \centering\small
+\begin{frame}{Part 2 · 怎么测：四组模拟 AI 负载}
+  \centering
+  \includegraphics[width=0.92\textwidth]{assets/diag_workloads.pdf}
+
+  \vspace{0.35em}
+  \begin{columns}[T]
+    \begin{column}{0.52\textwidth}
+      \footnotesize
+      \textbf{测什么}
+      \begin{itemize}
+        \item 命中率、磁盘读次数
+        \item \texttt{r\_time()} 计时（10MHz）
+        \item \texttt{bcache} 锁自旋次数
+      \end{itemize}
+    \end{column}
+    \begin{column}{0.46\textwidth}
+      \footnotesize
+      \textbf{怎么保证不“作弊”}
+      \begin{itemize}
+        \item 每个块写入校验和，读出来必须对
+        \item 每次访问恰好触发一次 \texttt{bget}
+        \item 每组跑 5 轮，取中位数
+      \end{itemize}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ---------- Slide 9
+\begin{frame}{Part 2 · 结果：命中率、磁盘读与三个结论}
+  \begin{columns}[T]
+    \begin{column}{0.545\textwidth}
+      \centering
+      \includegraphics[width=\textwidth]{assets/fig_hitrate.pdf}\\
+      \scriptsize 四组负载的命中率（5 轮中位数）
+    \end{column}
+    \begin{column}{0.435\textwidth}
+      \centering
+      \includegraphics[width=\textwidth]{assets/fig_diskread.pdf}\\
+      \scriptsize 相对 LRU 的磁盘读削减
+    \end{column}
+  \end{columns}
+
+  \vspace{0.15em}
+  \footnotesize
+  \begin{enumerate}
+    \item \hl{W3 是分水岭}：工作集 36 块 > 缓存 30 块，LRU 与 SIEVE 都是
+          \textbf{0\%}，S3-FIFO 保持 \textbf{54.3\%}，磁盘读 720→329（\textbf{-54\%}）。
+    \item \textbf{Small 比例不敏感}：10\% vs 20\% 只差 1--2 个百分点，10\% 是稳妥默认值。
+    \item \textbf{代价是锁竞争}：W4 中 S3-FIFO 自旋次数中位数约为 LRU 的 7 倍——
+          淘汰路径要在锁内扫描队列，正是 Lab 6 说的“临界区长度决定锁竞争”。
+  \end{enumerate}
+\end{frame}
+
+% ---------- Slide 10
+\begin{frame}{Part 2 · AI 写的代码踩了什么坑}
+  \begin{block}{\small 最典型的一个：哈希桶链表成环，\texttt{ls} 直接挂起}
+    \footnotesize
+    \begin{itemize}
+      \item AI 第一版复用了缓冲区，但\textbf{忘了把它从旧的哈希桶里摘掉}
+      \item 同一个块同时挂在两条桶链上，查找时形成环 → 死循环
+      \item 现象很迷惑：\texttt{wc} 正常，\texttt{ls} 卡死，内核也不 panic
+      \item 定位方法：在 \texttt{kexec} 前后加打印，发现卡在 \texttt{loadseg}，
+            再回到 \texttt{bget} 的桶操作才找到根因
+    \end{itemize}
+  \end{block}
+
+  \vspace{0.5em}
+  \begin{block}{\small 第二个：\texttt{usertests} 发现的真实功能 Bug}
+    \footnotesize
+    S3-FIFO 的二次机会最多要给每个块 3 次机会，
+    但我的扫描上限只设了 30 次——\texttt{bigwrite} 用例下直接
+    \texttt{panic: bget: no buffers}。\\
+    \hl{是补跑回归测试才发现的，压测完全看不出来。}
+  \end{block}
+\end{frame}
+
+% ---------- Slide 11
+\begin{frame}{Part 2 · 感悟：AI 给系统开发带来了什么}
+  \begin{enumerate}
+    \small
+    \item \textbf{瓶颈从“写代码”转移到“定义正确性”}\\
+          \footnotesize
+          AI 能在几分钟内写出可编译的替换算法，但
+          \key{不变量、评测器、防作弊设计}仍然得人来想。
+
+    \item \textbf{AI 很擅长写“看起来对”的代码，不擅长守住内核契约}\\
+          \footnotesize
+          哈希桶成环、扫描上限太短——这类 bug
+          语义上说得通，但违反隐性约束。
+
+    \item \textbf{评测器是 AI 时代的核心资产}\\
+          \footnotesize
+          本实验里“每块校验和 + 恰好一次 bget”的设计，
+          让 AI 无法用错误数据换高命中率。
+
+    \item \textbf{内核正在从静态算法走向负载感知}\\
+          \footnotesize
+          Linux 的 \texttt{cache\_ext} / \texttt{sched\_ext} 已经允许
+          用 eBPF 按负载自定义策略——本实验是这条路线的最小缩影。
+  \end{enumerate}
+\end{frame}
+
+% ---------- Slide 12
+\begin{frame}{}
+  \centering
+  \vspace{2em}
+  {\Large 谢谢}
+
+  \vspace{1.5em}
+  \small
   \textit{让 AI 写代码，让不变量与评测器守住正确性。}
 \end{frame}
 
