@@ -1,0 +1,460 @@
+\documentclass[a4paper,12pt]{ctexart}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{hyperref}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\lstset{
+  language=C,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue!70!black}\bfseries,
+  commentstyle=\color{green!45!black},
+  stringstyle=\color{orange!70!black},
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  stepnumber=1,
+  numbersep=8pt,
+  frame=single,
+  rulecolor=\color{gray!40},
+  backgroundcolor=\color{gray!5},
+  breaklines=true,
+  showstringspaces=false,
+  tabsize=2,
+  columns=fullflexible
+}
+
+\title{MIT 6.1810 Lab 7: File System 实验报告}
+\author{操作系统实验（xv6-labs-2025 · \texttt{fs} 分支）}
+\date{2026年12月15日}
+
+\begin{document}
+
+\sloppy
+\maketitle
+
+\section{实验概述}
+
+本实验基于 MIT 6.1810（2025）xv6 \texttt{fs} 分支（单核 QEMU 环境，\texttt{CPUS=1}，文件系统大小 \texttt{FSSIZE=200000} 块），为 xv6 文件系统实现两个功能：
+\begin{enumerate}
+  \item \textbf{大文件（Large Files）}：在磁盘 inode 中增加二级间接块（doubly-indirect block），将单个文件的最大大小从 268 块扩展到 65,803 块。
+  \item \textbf{符号链接（Symbolic Links）}：新增 \texttt{symlink(char *target, char *path)} 系统调用，并让 \texttt{open()} 支持跟随符号链接（含递归跟随与环检测），同时用 \texttt{O\_NOFOLLOW} 允许打开符号链接本身。
+\end{enumerate}
+
+实验准备阶段已阅读 xv6 book 第 10 章并切换到 \texttt{fs} 分支执行 \texttt{make clean}；\texttt{mkfs} 的输出确认元数据与总块数符合实验说明：\texttt{nmeta 71 (boot, super, log blocks 31, inode blocks 13, bitmap blocks 25)}、\texttt{blocks 199929 total 200000}。
+
+% ====================================================================
+\section{任务一：大文件（Large Files）}
+
+\subsection{原理与布局设计}
+
+原版 xv6 的 \texttt{struct dinode} 中 \texttt{addrs[]} 有 13 项：前 12 项为直接块（\texttt{NDIRECT}=12），第 13 项指向一个一级间接块，其中可存 \texttt{BSIZE / sizeof(uint)} $= 256$ 个块号，故最大文件为 $12 + 256 = 268$ 块。
+
+本实验保持 \texttt{struct dinode} 的总大小不变（仍为 \texttt{addrs[NDIRECT+2]}，即 13 个 \texttt{uint}），将 \texttt{NDIRECT} 改为 11，从而让出 1 个直接块号存放二级间接块：
+\begin{itemize}
+  \item \texttt{ip->addrs[0..10]}：11 个直接块；
+  \item \texttt{ip->addrs[11]}（即 \texttt{addrs[NDIRECT]}）：一级间接块，存放 256 个数据块号；
+  \item \texttt{ip->addrs[12]}（即 \texttt{addrs[NDIRECT+1]}）：二级间接块，存放 256 个一级间接块的块号，每个一级间接块再存放 256 个数据块号。
+\end{itemize}
+
+因此最大文件块数为
+\[
+\texttt{MAXFILE} = 11 + 256 + 256 \times 256 = 65{,}803.
+\]
+与原来的 268 块相比，净增 $(256 \times 256) - 1 = 65{,}535$ 块，正对应实验说明中的计算。图~\ref{fig:layout} 给出了 \texttt{dinode} 中 \texttt{addrs[]} 与各级间接块、数据块之间的索引关系。
+
+\begin{figure}[H]
+  \centering
+  \resizebox{0.98\textwidth}{!}{%
+  \begin{tikzpicture}[
+      font=\small,
+      box/.style={draw, rounded corners=2pt, minimum height=0.75cm, align=center, inner sep=3pt},
+      din/.style={box, fill=blue!8},
+      ind/.style={box, fill=orange!12},
+      dat/.style={box, fill=green!10},
+      arr/.style={-{Latex[length=2mm]}, thick}
+    ]
+    \node[din, minimum width=1.5cm, minimum height=2.4cm] (di) at (0,1.5) {\texttt{dinode}};
+    % row 1: direct
+    \node[din, minimum width=1.9cm] (d0) at (2.9,3.4) {\texttt{addrs[0..10]}};
+    \node[dat, minimum width=1.9cm] (d1) at (6.2,3.4) {11 个直接块};
+    % row 2: single indirect
+    \node[din, minimum width=1.9cm] (s0) at (2.9,1.75) {\texttt{addrs[11]}};
+    \node[ind, minimum width=2.2cm] (s1) at (6.2,1.75) {一级间接块\\256 个块号};
+    \node[dat, minimum width=1.9cm] (s2) at (9.6,1.75) {256 个数据块};
+    % row 3: double indirect
+    \node[din, minimum width=1.9cm] (w0) at (2.9,0) {\texttt{addrs[12]}};
+    \node[ind, minimum width=2.2cm] (w1) at (6.2,0) {二级间接块\\256 个块号};
+    \node[ind, minimum width=2.2cm] (w2) at (9.6,0) {一级间接块\\256 个块号};
+    \node[dat, minimum width=1.9cm] (w3) at (13.0,0) {256 个数据块};
+    % arrows
+    \draw[arr] (di.east) -- (d0.west);
+    \draw[arr] (di.east) -- (s0.west);
+    \draw[arr] (di.east) -- (w0.west);
+    \draw[arr] (d0) -- (d1);
+    \draw[arr] (s0) -- (s1);
+    \draw[arr] (s1) -- (s2);
+    \draw[arr] (w0) -- (w1);
+    \draw[arr] (w1) -- node[above, font=\scriptsize] {256 个} (w2);
+    \draw[arr] (w2) -- node[above, font=\scriptsize] {256 个} (w3);
+  \end{tikzpicture}}
+  \caption{\texttt{addrs[]}、一级/二级间接块与数据块的层级关系}
+  \label{fig:layout}
+\end{figure}
+
+\begin{lstlisting}[caption={kernel/fs.h 中的常量与 inode 声明}]
+#define NDIRECT 11
+#define NINDIRECT (BSIZE / sizeof(uint))
+#define NDINDIRECT (NINDIRECT * NINDIRECT)
+#define MAXFILE (NDIRECT + NINDIRECT + NDINDIRECT)
+...
+struct dinode {
+  short type;           // File type
+  short major;          // Major device number (T_DEVICE only)
+  short minor;          // Minor device number (T_DEVICE only)
+  short nlink;          // Number of links to inode in file system
+  uint size;            // Size of file (bytes)
+  uint addrs[NDIRECT+2];   // Data block addresses: direct, single-, double-indirect
+};
+\end{lstlisting}
+
+注意 \texttt{kernel/file.h} 中内存态 \texttt{struct inode} 的 \texttt{addrs[]} 声明必须同步改为 \texttt{NDIRECT+2}，否则 \texttt{iupdate()}/\texttt{ilock()} 中的 \texttt{memmove(..., sizeof(ip->addrs))} 会与磁盘结构错位。由于 \texttt{NDIRECT} 变化，\texttt{mkfs} 对已有镜像不兼容，实验过程中删除了旧的 \texttt{fs.img} 重新生成（\texttt{make} 会自动重建）。
+
+\subsection{bmap()：二级间接块映射}
+
+\texttt{bmap(ip, bn)} 将文件的逻辑块号 \texttt{bn} 映射为磁盘块号，并在需要时分配块。为二级间接块增加的处理位于函数末尾：先减去 \texttt{NDIRECT} 与 \texttt{NINDIRECT}，若剩余 \texttt{bn < NDINDIRECT}，则：
+\begin{enumerate}
+  \item 若 \texttt{ip->addrs[NDIRECT+1]} 为 0，调用 \texttt{balloc()} 分配二级间接块，并写回 \texttt{ip->addrs[NDIRECT+1]}；
+  \item 读取二级间接块，用 \texttt{idx1 = bn / NINDIRECT} 定位其指向的一级间接块；若该槽位为 0 则分配之、写回二级间接块并 \texttt{log\_write()}；
+  \item 读取该一级间接块，用 \texttt{idx2 = bn \% NINDIRECT} 定位数据块；若为 0 则分配之并写回一级间接块；
+  \item 返回数据块号。每一处 \texttt{bread()} 都对应一次 \texttt{brelse()}，分配失败时也确保先 \texttt{brelse()} 再返回 0。
+\end{enumerate}
+
+\begin{lstlisting}[caption={kernel/fs.c 中 bmap() 的二级间接块分支}]
+  bn -= NINDIRECT;
+
+  if(bn < NDINDIRECT){
+    // Doubly-indirect: allocate the top block if necessary.
+    if((addr = ip->addrs[NDIRECT+1]) == 0){
+      addr = balloc(ip->dev);
+      if(addr == 0)
+        return 0;
+      ip->addrs[NDIRECT+1] = addr;
+    }
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+    uint idx1 = bn / NINDIRECT;
+    if((addr = a[idx1]) == 0){
+      addr = balloc(ip->dev);
+      if(addr == 0){
+        brelse(bp);
+        return 0;
+      }
+      a[idx1] = addr;
+      log_write(bp);
+    }
+    brelse(bp);
+
+    // Second level: allocate the data block if necessary.
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+    uint idx2 = bn % NINDIRECT;
+    if((addr = a[idx2]) == 0){
+      addr = balloc(ip->dev);
+      if(addr){
+        a[idx2] = addr;
+        log_write(bp);
+      }
+    }
+    brelse(bp);
+    return addr;
+  }
+
+  panic("bmap: out of range");
+}
+\end{lstlisting}
+
+\subsection{itrunc()：释放二级间接块的全部块}
+
+文件被截断或删除时，\texttt{itrunc()} 必须释放所有层次的块，否则磁盘块会永久泄漏；\texttt{usertests} 虽然统计的是物理空闲页（\texttt{countfree()}），但反复创建/删除大文件时泄漏最终会耗尽 \texttt{FSSIZE}=200000 块的磁盘空间。在原有直接块与一级间接块释放之后，增加对 \texttt{ip->addrs[NDIRECT+1]} 的处理：遍历二级间接块中的 256 个槽位，对每个非零一级间接块先遍历释放其 256 个数据块，再释放一级间接块本身，最后释放二级间接块并将 \texttt{addrs[NDIRECT+1]} 清零。
+
+\begin{lstlisting}[caption={kernel/fs.c 中 itrunc() 的二级间接块释放}]
+  if(ip->addrs[NDIRECT+1]){
+    bp = bread(ip->dev, ip->addrs[NDIRECT+1]);
+    a = (uint*)bp->data;
+    for(j = 0; j < NINDIRECT; j++){
+      if(a[j]){
+        bp2 = bread(ip->dev, a[j]);
+        a2 = (uint*)bp2->data;
+        for(k = 0; k < NINDIRECT; k++){
+          if(a2[k])
+            bfree(ip->dev, a2[k]);
+        }
+        brelse(bp2);
+        bfree(ip->dev, a[j]);
+      }
+    }
+    brelse(bp);
+    bfree(ip->dev, ip->addrs[NDIRECT+1]);
+    ip->addrs[NDIRECT+1] = 0;
+  }
+\end{lstlisting}
+
+\subsection{mkfs 的同步适配}
+
+由于 \texttt{mkfs} 负责把初始用户程序写入镜像，它同样支持 \texttt{MAXFILE} 范围的文件布局。将原来唯一的 \texttt{else} 分支改为先判断 \texttt{fbn < NDIRECT + NINDIRECT} 的一级间接情形，再新增二级间接分支：读取/分配 \texttt{din.addrs[NDIRECT+1]} 指向的二级间接块，按 \texttt{bn / NINDIRECT} 找到并分配一级间接块，再按 \texttt{bn \% NINDIRECT} 找到并分配数据块。实验要求修改 \texttt{NDIRECT} 后必须重新生成 \texttt{fs.img}，重新生成时的 mkfs 输出即为上述 \texttt{nmeta 71 ... total 200000}。
+
+\begin{lstlisting}[caption={mkfs/mkfs.c 中 iappend() 的二级间接分支}]
+    } else if(fbn < NDIRECT + NINDIRECT){
+      ...
+    } else {
+      uint bn = fbn - NDIRECT - NINDIRECT;
+      uint indirect2[NINDIRECT];
+      if(xint(din.addrs[NDIRECT+1]) == 0){
+        din.addrs[NDIRECT+1] = xint(freeblock++);
+      }
+      rsect(xint(din.addrs[NDIRECT+1]), (char*)indirect2);
+      if(indirect2[bn / NINDIRECT] == 0){
+        indirect2[bn / NINDIRECT] = xint(freeblock++);
+        wsect(xint(din.addrs[NDIRECT+1]), (char*)indirect2);
+      }
+      rsect(xint(indirect2[bn / NINDIRECT]), (char*)indirect);
+      if(indirect[bn % NINDIRECT] == 0){
+        indirect[bn % NINDIRECT] = xint(freeblock++);
+        wsect(xint(indirect2[bn / NINDIRECT]), (char*)indirect);
+      }
+      x = xint(indirect[bn % NINDIRECT]);
+    }
+\end{lstlisting}
+
+\subsection{测试结果}
+
+运行 \texttt{bigfile} 的结果如图~\ref{fig:bigfile} 所示：程序成功写入 \texttt{65803 blocks}，随后重新打开文件逐块读取校验全部正确，输出 \texttt{bigfile done; ok}。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.68\textwidth]{assets/bigfile.png}
+  \caption{\texttt{bigfile} 运行结果：\texttt{wrote 65803 blocks} 且校验通过}
+  \label{fig:bigfile}
+\end{figure}
+
+% ====================================================================
+\section{任务二：符号链接（Symbolic Links）}
+
+\subsection{系统调用接入与常量定义}
+
+新增 \texttt{symlink(const char *target, const char *path)} 系统调用，需要完成以下接入（表~\ref{tab:symlink_wiring}）：
+
+\begin{table}[H]
+  \centering
+  \small
+  \caption{符号链接系统调用的接入点}
+  \label{tab:symlink_wiring}
+  \begin{tabular}{l l}
+    \toprule
+    \textbf{文件} & \textbf{修改} \\
+    \midrule
+    \texttt{kernel/syscall.h} & 定义 \texttt{\#define SYS\_symlink 22} \\
+    \texttt{kernel/syscall.c} & 声明 \texttt{sys\_symlink} 并在 \texttt{syscalls[]} 中注册 \\
+    \texttt{user/usys.pl} & 增加 \texttt{entry("symlink")} 生成用户态桩函数 \\
+    \texttt{user/user.h} & 声明 \texttt{int symlink(const char*, const char*)} \\
+    \texttt{kernel/stat.h} & 新增文件类型 \texttt{\#define T\_SYMLINK 4} \\
+    \texttt{kernel/fcntl.h} & 新增 \texttt{\#define O\_NOFOLLOW 0x800} \\
+    \texttt{kernel/sysfile.c} & 实现 \texttt{sys\_symlink()} 并修改 \texttt{sys\_open()} \\
+    \texttt{Makefile} & 在 \texttt{LAB=fs} 的 \texttt{UPROGS} 中加入 \texttt{\$U/\_symlinktest} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+其中 \texttt{O\_NOFOLLOW} 取 \texttt{0x800}，与现有 \texttt{O\_RDONLY=0x000}、\texttt{O\_WRONLY=0x001}、\texttt{O\_RDWR=0x002}、\texttt{O\_CREATE=0x200}、\texttt{O\_TRUNC=0x400} 均不重叠，因为 \texttt{open} 的标志是按位或组合的。
+
+\subsection{sys\_symlink()：创建符号链接}
+
+实现遵循实验要求：\texttt{target} 不需要存在；目标路径保存在符号链接 inode 的数据块中（以 NUL 结尾的字符串）；成功返回 0，失败返回 -1。流程如下：
+\begin{enumerate}
+  \item \texttt{argstr()} 取出 \texttt{target} 与 \texttt{path}，并计算 \texttt{len = strlen(target) + 1}；
+  \item \texttt{begin\_op()} 开启事务；\texttt{nameiparent(path, name)} 取得父目录 inode 与末级名字；若父目录不存在则失败返回；
+  \item 锁定父目录并 \texttt{dirlookup()} 检查 \texttt{path} 是否已存在；如果存在（无论是什么类型）则返回 -1（避免覆盖已有文件）；
+  \item 调用 \texttt{ialloc(dp->dev, T\_SYMLINK)} 分配类型为 \texttt{T\_SYMLINK} 的 inode，设置 \texttt{nlink=1} 并 \texttt{iupdate()}；
+  \item 用 \texttt{writei(ip, 0, (uint64)target, 0, len)} 把目标路径写入 inode 数据区（自动经 \texttt{bmap()} 分配数据块）；
+  \item 用 \texttt{dirlink(dp, name, ip->inum)} 将新 inode 链接进父目录；
+  \item 任何一步失败时都将 \texttt{ip->nlink} 置 0，释放并 \texttt{end\_op()}，与 \texttt{create()} 的错误处理保持一致。
+\end{enumerate}
+
+\begin{lstlisting}[caption={kernel/sysfile.c 中的 sys\_symlink()}]
+uint64
+sys_symlink(void)
+{
+  char target[MAXPATH], path[MAXPATH], name[DIRSIZ];
+  struct inode *ip, *dp;
+  int len;
+
+  if(argstr(0, target, MAXPATH) < 0 || argstr(1, path, MAXPATH) < 0)
+    return -1;
+  len = strlen(target) + 1;
+
+  begin_op();
+  if((dp = nameiparent(path, name)) == 0){
+    end_op();
+    return -1;
+  }
+  ilock(dp);
+  if((ip = dirlookup(dp, name, 0)) != 0){
+    // Path already exists.
+    iunlockput(dp);
+    iput(ip);
+    end_op();
+    return -1;
+  }
+
+  if((ip = ialloc(dp->dev, T_SYMLINK)) == 0){
+    iunlockput(dp);
+    end_op();
+    return -1;
+  }
+  ilock(ip);
+  ip->nlink = 1;
+  iupdate(ip);
+
+  if(writei(ip, 0, (uint64)target, 0, len) != len){
+    ip->nlink = 0;
+    iupdate(ip);
+    iunlockput(ip);
+    iunlockput(dp);
+    end_op();
+    return -1;
+  }
+
+  if(dirlink(dp, name, ip->inum) < 0){
+    ip->nlink = 0;
+    iupdate(ip);
+    iunlockput(ip);
+    iunlockput(dp);
+    end_op();
+    return -1;
+  }
+
+  iunlockput(ip);
+  iunlockput(dp);
+  end_op();
+  return 0;
+}
+\end{lstlisting}
+
+\subsection{sys\_open()：跟随符号链接与环检测}
+
+在 \texttt{sys\_open()} 的非 \texttt{O\_CREATE} 分支中，用循环迭代地跟随符号链接，深度上限取实验建议的 10：
+\begin{itemize}
+  \item 每次迭代先 \texttt{ilock(ip)}；若 \texttt{ip->type != T\_SYMLINK} 或指定了 \texttt{O\_NOFOLLOW}，则跳出循环，按普通文件/目录/设备继续原有逻辑（\texttt{O\_NOFOLLOW} 时打开的就是符号链接本身，\texttt{fstat} 可看到 \texttt{T\_SYMLINK}）；
+  \item 若深度已达 10（\texttt{depth++ >= 10}）则 \texttt{iunlockput(ip)} 并 \texttt{end\_op()} 返回 -1，由此拒绝环（如 \texttt{b->a->b}）；
+  \item 否则从 inode 数据区 \texttt{readi()} 读出目标路径（最多 \texttt{MAXPATH-1} 字节），校验长度后补 NUL；释放当前 inode，再 \texttt{namei(target)} 解析新路径；
+  \item 若目标不存在（\texttt{namei} 返回 0）则立即失败返回 -1，满足“目标文件不存在时 open 必须失败”；
+  \item 若目标是另一符号链接，循环继续跟随，直到遇到非链接文件或达到深度上限。
+\end{itemize}
+
+\begin{lstlisting}[caption={kernel/sysfile.c 中 sys\_open() 的符号链接跟随逻辑}]
+  } else {
+    if((ip = namei(path)) == 0){
+      end_op();
+      return -1;
+    }
+    // Follow symbolic links (at most 10 hops to reject cycles).
+    int depth = 0;
+    for(;;){
+      ilock(ip);
+      if(ip->type != T_SYMLINK || (omode & O_NOFOLLOW))
+        break;
+      if(depth++ >= 10){
+        iunlockput(ip);
+        end_op();
+        return -1;
+      }
+      char target[MAXPATH];
+      // Symlink targets are stored NUL-terminated in the inode's data.
+      int m = readi(ip, 0, (uint64)target, 0, MAXPATH - 1);
+      if(m <= 0 || m > MAXPATH - 1){
+        iunlockput(ip);
+        end_op();
+        return -1;
+      }
+      target[m] = 0;
+      iunlockput(ip);
+      if(target[0] == 0 || (ip = namei(target)) == 0){
+        end_op();
+        return -1;
+      }
+    }
+    if(ip->type == T_DIR && omode != O_RDONLY){
+      iunlockput(ip);
+      end_op();
+      return -1;
+    }
+  }
+\end{lstlisting}
+
+由于只修改了 \texttt{open}，其他系统调用（\texttt{link}、\texttt{unlink}、\texttt{chdir} 等）在查找路径时沿用 \texttt{namei}/\texttt{nameiparent} 的“不跟随”语义，操作的是符号链接 inode 本身，符合实验要求 7。对于 \texttt{open} 打开符号链接本身的情形（\texttt{O\_NOFOLLOW}），后续 \texttt{read}/\texttt{write} 对它按普通文件的 inode 数据操作；测试中只用 \texttt{fstat} 检查其类型。
+
+\subsection{测试结果}
+
+运行 \texttt{symlinktest} 的结果如图~\ref{fig:symlink} 所示：两个子测试 \texttt{test symlinks} 与 \texttt{test concurrent symlinks} 均输出 \texttt{ok}。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.62\textwidth]{assets/symlink.png}
+  \caption{\texttt{symlinktest} 运行结果：普通与并发符号链接测试全部通过}
+  \label{fig:symlink}
+\end{figure}
+
+% ====================================================================
+\section{综合测试与实验总结}
+
+\subsection{usertests -q}
+
+在完成两项任务后运行 \texttt{usertests -q}，全部 63 项快速测试通过，最终输出 \texttt{ALL TESTS PASSED}。其中 \texttt{writebig} 会按新的 \texttt{MAXFILE} 写入 65,803 块，因此该测试耗时明显增加；输出中的 \texttt{usertrap(): unexpected scause ...} 来自故意访问非法地址的测试（\texttt{kernmem}、\texttt{lazy\_unmap}、\texttt{MAXVAplus}、\texttt{nowrite}、\texttt{sbrkbugs}、\texttt{stacktest}），属预期行为。运行结果见图~\ref{fig:usertests1} 与图~\ref{fig:usertests2}。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.66\textwidth]{assets/usertests_1.png}
+  \caption{\texttt{usertests -q} 运行中：\texttt{writebig} 等文件系统测试通过}
+  \label{fig:usertests1}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.66\textwidth]{assets/usertests_2.png}
+  \caption{\texttt{usertests -q} 全部通过：\texttt{ALL TESTS PASSED}（上方为预期内的 \texttt{usertrap} 提示）}
+  \label{fig:usertests2}
+\end{figure}
+
+\subsection{make grade}
+
+在仓库根目录运行 \texttt{make grade}（评分脚本 \texttt{grade-lab-fs}），依次检查 \texttt{bigfile}（40 分）、\texttt{symlinktest} 的两个子测试（各 20 分）、\texttt{usertests -q}（19 分）与 \texttt{time.txt}（1 分），最终得分 \texttt{100/100}，结果如图~\ref{fig:makegrade} 所示。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.68\textwidth]{assets/makegrade.png}
+  \caption{\texttt{make grade} 全部测试通过（100/100）}
+  \label{fig:makegrade}
+\end{figure}
+
+\subsection{实验心得}
+
+\begin{enumerate}
+  \item 二级间接块的设计本质上是在不改变 \texttt{struct dinode} 大小的前提下，用“少一个直接块”的代价换来一整个额外的间接层；逻辑块号到磁盘块号的映射应注意先减去 \texttt{NDIRECT} 与 \texttt{NINDIRECT} 后再拆分为“一级间接块下标 / 块内下标”，同时 \texttt{itrunc()} 必须按相反层次完整释放三级结构，否则会导致磁盘块泄漏。
+  \item 修改 \texttt{NDIRECT} 会影响所有依赖磁盘布局的组件（\texttt{struct dinode}、\texttt{struct inode}、\texttt{mkfs}），任何一处不同步都会表现为难以定位的数据错误；重新生成 \texttt{fs.img} 也是必要步骤。
+  \item 符号链接的跟随只应在 \texttt{open} 中进行，并且每次跳转都要及时释放原 inode 的锁与引用；深度阈值既解决了环路终止问题，也避免了恶意/损坏链接造成的无限循环。
+\end{enumerate}
+
+\end{document}
